@@ -155,6 +155,12 @@ func main() {
 			fmt.Printf("[note] system prompt refreshed from persona file (stored copy was different)\n")
 		}
 		sess.System = p.System
+		// Backfill the owning persona for legacy session files that
+		// predate the persona field (persisted on the next save), so
+		// /history renders proper turn headers instead of blanks.
+		if sess.Persona == "" {
+			sess.Persona = p.Name
+		}
 	}
 
 	if resumed {
