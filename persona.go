@@ -128,7 +128,7 @@ func initCommand(name, personasDir string) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
-	tmpl := "---\nname: " + name + "\nmodel: qwen3-14b-32k\ntemperature: 0.8\n---\n\n" +
+	tmpl := "---\nname: " + name + "\nmodel: qwen3:8b\ntemperature: 0.8\n---\n\n" +
 		"You are ... Describe this persona's identity, voice, knowledge, and rules here.\n"
 	if err := os.WriteFile(path, []byte(tmpl), 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
