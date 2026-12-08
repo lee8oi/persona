@@ -81,6 +81,7 @@ func streamChat(a api, model string, msgs []Message) (string, error) {
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
 	var full strings.Builder
+	done := false
 	for sc.Scan() {
 		var c chatChunk
 		if json.Unmarshal(sc.Bytes(), &c) != nil {
@@ -95,10 +96,21 @@ func streamChat(a api, model string, msgs []Message) (string, error) {
 		fmt.Print(c.Message.Content)
 		full.WriteString(c.Message.Content)
 		if c.Done {
+			done = true
 			break
 		}
 	}
-	return full.String(), sc.Err()
+	if err := sc.Err(); err != nil {
+		return full.String(), err
+	}
+	// Clean EOF without a done chunk means the stream was cut mid-reply —
+	// typically the server died. Treat as failure so the caller rolls the
+	// user turn back instead of committing a truncated (possibly empty)
+	// assistant message to the session.
+	if !done {
+		return full.String(), fmt.Errorf("ollama: stream ended without completion")
+	}
+	return full.String(), nil
 }
 
 // complete performs a non-streaming call, used for compaction summarization.
