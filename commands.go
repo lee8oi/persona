@@ -72,6 +72,18 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 		}
 
 	case "new":
+		// Losslessness invariant: the live dialogue is archived verbatim
+		// before the session is discarded. Never rebind with unarchived
+		// turns outstanding.
+		if len(sess.Messages) > 0 {
+			if err := appendArchive(archivePathFor(*path), sess.Messages); err != nil {
+				fmt.Fprintf(os.Stderr, "[error] archive append failed: %v\n", err)
+				return false // keep the current session; nothing lost
+			}
+		}
+		if err := archiveMarker(archivePathFor(*path), "--- session archived at /new ---"); err != nil {
+			fmt.Fprintf(os.Stderr, "[warn] archive marker failed: %v\n", err)
+		}
 		*sessPtr = &Session{Persona: sess.Persona, Model: *model, System: sess.System}
 		*path = filepath.Join(dir, time.Now().Format("2006-01-02-150405")+".json")
 		fmt.Printf("new session: %s\n", *path)
@@ -99,10 +111,13 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 			fmt.Printf("(%d earlier live turns not shown; use /history <larger-N>)\n", start/2)
 		}
 		if sess.Evicted > 0 {
-			if sess.Summary != "" {
-				fmt.Printf("(%d messages evicted by trimming; see /summary)\n", sess.Evicted)
-			} else {
-				fmt.Printf("(%d messages evicted by trimming and dropped; they are not recoverable from this session)\n", sess.Evicted)
+			switch {
+			case sess.Summary != "":
+				fmt.Printf("(%d messages evicted by trimming; see /summary, and archived verbatim for /recall)\n", sess.Evicted)
+			case sess.Archived:
+				fmt.Printf("(%d messages evicted by trimming; archived verbatim and retrievable via /recall)\n", sess.Evicted)
+			default:
+				fmt.Printf("(%d messages evicted by trimming before archiving existed; not recoverable)\n", sess.Evicted)
 			}
 		}
 

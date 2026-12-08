@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -20,15 +23,19 @@ type Message struct {
 // Session is the on-disk unit of persistence per persona: everything needed
 // to reconstruct a conversation, including the persona system prompt.
 type Session struct {
-	Persona  string    `json:"persona,omitempty"` // owning persona name
-	Model    string    `json:"model"`             // model tag used for this session
-	System   string    `json:"system"`            // persona system prompt
-	Summary  string    `json:"summary,omitempty"` // rolling compaction of evicted turns
-	Evicted  int       `json:"evicted,omitempty"` // total messages evicted by trimming (all time)
-	Messages []Message `json:"messages"`          // live dialogue (user/assistant pairs)
+	Persona  string    `json:"persona,omitempty"`  // owning persona name
+	Model    string    `json:"model"`              // model tag used for this session
+	System   string    `json:"system"`             // persona system prompt
+	Summary  string    `json:"summary,omitempty"`  // rolling compaction of evicted turns
+	Evicted  int       `json:"evicted,omitempty"`  // total messages evicted by trimming (all time)
+	Archived bool      `json:"archived,omitempty"` // true once any eviction went to the archive (footer wording)
+	Messages []Message `json:"messages"`           // live dialogue (user/assistant pairs)
 }
 
-// Save writes the session as pretty-printed JSON, creating directories as needed.
+// Save writes the session as pretty-printed JSON, creating directories as
+// needed. The write is atomic: marshal, write a temp file alongside the
+// target, then rename over it, so a crash mid-save can never leave a
+// truncated session file behind.
 func (s *Session) Save(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -37,7 +44,11 @@ func (s *Session) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // LoadSession reads a previously saved session file.
@@ -76,6 +87,75 @@ func findLatestSession(dir string) (string, bool) {
 		return "", false
 	}
 	return filepath.Join(dir, latest), true
+}
+
+// ---------------------------------------------------------------------------
+// Archive (lossless cold storage for evicted/archived turns)
+// ---------------------------------------------------------------------------
+
+// appendArchive appends messages verbatim to the persona's archive file as
+// one JSON object per line. Archival MUST happen before any operation that
+// removes the messages from the live session (trim results, /new rebind):
+// that ordering is the losslessness invariant — a crash mid-sequence can
+// duplicate a line in the archive but can never lose one. Appends are
+// fsync'd; archive events are rare, so the cost is nil.
+func appendArchive(archivePath string, msgs []Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(archivePath), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(archivePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	now := time.Now().UTC().Format(time.RFC3339)
+	w := bufio.NewWriter(f)
+	enc := json.NewEncoder(w)
+	for i := range msgs {
+		line := archiveLine{Time: now, Role: msgs[i].Role, Content: msgs[i].Content}
+		if err := enc.Encode(line); err != nil {
+			return err
+		}
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// archiveLine is one verbatim archived message. Time records when the
+// message was archived (per-message original times were never tracked).
+type archiveLine struct {
+	Time    string `json:"time"`
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// archiveMarker writes a human-readable session-boundary line marking a
+// transition such as the end of a session at /new.
+func archiveMarker(archivePath, note string) error {
+	if err := os.MkdirAll(filepath.Dir(archivePath), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(archivePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err = fmt.Fprintf(f, "%s %s\n", now, note)
+	return err
+}
+
+// archivePathFor maps a session file path to its companion archive path in
+// the sibling archive/ directory: <dir>/../archive/<stem>.jsonl.
+func archivePathFor(sessionPath string) string {
+	dir := filepath.Dir(filepath.Dir(sessionPath)) // sessions/ -> persona dir
+	stem := strings.TrimSuffix(filepath.Base(sessionPath), ".json")
+	return filepath.Join(dir, "archive", stem+".jsonl")
 }
 
 // resolveSessionPath finds a session file by name or path. Absolute paths

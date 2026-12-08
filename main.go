@@ -209,10 +209,19 @@ func main() {
 		// exchange; corrected on the following turn.
 		evicted := sess.trim(*budget)
 		if len(evicted) > 0 {
+			// Losslessness invariant: archive before the messages leave
+			// the live session. Archive-first ordering means a crash here
+			// can duplicate lines, never lose them.
+			archivePath := archivePathFor(sessionPath)
+			if err := appendArchive(archivePath, evicted); err != nil {
+				fmt.Fprintf(os.Stderr, "[error] archive append failed: %v\n", err)
+				os.Exit(1) // refuse to drop unarchived turns
+			}
+			sess.Archived = true
 			if *compact {
 				sess.Summary = summarize(a, model, evicted, sess.Summary)
 			}
-			fmt.Printf("[context trimmed: %d turns evicted]\n", len(evicted))
+			fmt.Printf("[context trimmed: %d turns evicted and archived]\n", len(evicted))
 		}
 
 		sess.Save(sessionPath) // crash-safe: persist after every exchange
