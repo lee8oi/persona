@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -179,8 +181,12 @@ func sessionsCommandOne(p *Persona, dataRoot string) {
 		return
 	}
 
-	// Collect then reverse: os.ReadDir returns name-ascending order,
-	// newest-first display wants descending.
+	// Sort by the leading filename timestamp when present (ISO-style
+	// prefixes used by this program and /save copies), falling back to
+	// modification time for legacy plain-name files. Plain names have no
+	// parseable timestamp, so mtime is the best chronological signal we
+	// have; it is only consulted as a tiebreak within that group because
+	// timestamped files dominate the sort key.
 	var names []string
 	for _, e := range entries {
 		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
@@ -192,15 +198,48 @@ func sessionsCommandOne(p *Persona, dataRoot string) {
 		return
 	}
 
+	info := make(map[string]os.FileInfo, len(names))
+	for _, e := range entries {
+		if fi, err := e.Info(); err == nil {
+			info[e.Name()] = fi
+		}
+	}
+	sortKey := func(name string) (time.Time, bool) {
+		stem := strings.TrimSuffix(name, filepath.Ext(name))
+		// Leading timestamp: both plain (2006-01-02-150405.json) and
+		// /save copies (2006-01-02-150405-<name>.json) carry the same
+		// 17-byte ISO-style prefix.
+		if len(stem) >= 17 {
+			if t, err := time.Parse("2006-01-02-150405", stem[:17]); err == nil {
+				return t, true
+			}
+		}
+		if fi, ok := info[name]; ok {
+			return fi.ModTime(), false
+		}
+		return time.Time{}, false
+	}
+	sort.Slice(names, func(i, j int) bool {
+		ti, iok := sortKey(names[i])
+		tj, jok := sortKey(names[j])
+		if iok != jok {
+			return iok // parsed-timestamp files sort before mtime-only files
+		}
+		if !ti.Equal(tj) {
+			return ti.After(tj) // descending: newest first
+		}
+		return names[i] > names[j]
+	})
+
 	fmt.Printf("%s — %d session%s\n", p.Name, len(names), plural(len(names)))
-	for i := len(names) - 1; i >= 0; i-- {
-		path := filepath.Join(sdir, names[i])
+	for _, name := range names {
+		path := filepath.Join(sdir, name)
 		s, err := LoadSession(path)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "  %s: unreadable (%v)\n", names[i], err)
+			fmt.Fprintf(os.Stderr, "  %s: unreadable (%v)\n", name, err)
 			continue
 		}
-		fmt.Printf("  %-32s %3d turns   %s\n", names[i], len(s.Messages)/2, preview(s))
+		fmt.Printf("  %-32s %3d turns   %s\n", name, len(s.Messages)/2, preview(s))
 	}
 }
 
