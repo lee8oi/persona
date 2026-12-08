@@ -199,9 +199,10 @@ func main() {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[error] %v (turn discarded, retry)\n", err)
 			sess.Messages = sess.Messages[:len(sess.Messages)-1]
-			continue
+			continue // keep staged injection: the retried send should carry it
 		}
 		sess.Messages = append(sess.Messages, Message{Role: "assistant", Content: reply})
+		sess.Inject = nil // ephemeral: archived excerpts ride one request only
 
 		// Trim (and optionally compact) only after a successful reply, so
 		// a failed exchange never evicts history or summarizes into a

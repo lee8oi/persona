@@ -31,6 +31,11 @@ type Session struct {
 	Evicted  int       `json:"evicted,omitempty"`  // total messages evicted by trimming (all time)
 	Archived bool      `json:"archived,omitempty"` // true once any eviction went to the archive (footer wording)
 	Messages []Message `json:"messages"`           // live dialogue (user/assistant pairs)
+
+	// Inject holds recalled archive excerpts attached to the next request
+	// only. Not serialized: the verbatim text lives in the archive; the
+	// live context sees bounded excerpts at most once, then they clear.
+	Inject []Message `json:"-"`
 }
 
 // Save writes the session as pretty-printed JSON, creating directories as
@@ -65,29 +70,49 @@ func LoadSession(path string) (*Session, error) {
 	return &s, nil
 }
 
-// findLatestSession returns the newest session file in dir, assuming the
-// timestamp-based filenames (2006-01-02-150405.json) used by this program,
-// which sort lexicographically in chronological order. Saved copies
-// (/save) also carry a timestamp prefix, preserving the ordering.
+// findLatestSession returns the newest session file in dir. Files with a
+// leading filename timestamp (2006-01-02-150405 or the /save
+// <timestamp>-<name> variant) win by parsed time — lexicographic max is
+// wrong both for plain-name files (zebra.json sorts above any date) and
+// for save copies vs. their same-second fresh siblings. Legacy plain-name
+// files only compete among themselves, by modification time.
 func findLatestSession(dir string) (string, bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return "", false
 	}
-	latest := ""
+	bestStamp, bestPlain := "", ""
+	var bestTime time.Time
+	var bestPlainTime time.Time
 	for _, e := range entries {
 		name := e.Name()
 		if e.IsDir() || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		if name > latest {
-			latest = name
+		stem := strings.TrimSuffix(name, filepath.Ext(name))
+		if len(stem) >= 17 {
+			if t, perr := time.Parse("2006-01-02-150405", stem[:17]); perr == nil {
+				if bestStamp == "" || t.After(bestTime) ||
+					(t.Equal(bestTime) && name > bestStamp) {
+					bestStamp, bestTime = name, t
+				}
+				continue
+			}
+		}
+		if fi, ierr := e.Info(); ierr == nil {
+			if bestPlain == "" || fi.ModTime().After(bestPlainTime) ||
+				(fi.ModTime().Equal(bestPlainTime) && name > bestPlain) {
+				bestPlain, bestPlainTime = name, fi.ModTime()
+			}
 		}
 	}
-	if latest == "" {
-		return "", false
+	if bestStamp != "" {
+		return filepath.Join(dir, bestStamp), true
 	}
-	return filepath.Join(dir, latest), true
+	if bestPlain != "" {
+		return filepath.Join(dir, bestPlain), true
+	}
+	return "", false
 }
 
 // ---------------------------------------------------------------------------
@@ -187,10 +212,18 @@ func readArchiveLines(path string) []archiveLine {
 
 // recallCommand searches the persona's archives for messages containing
 // ALL given terms (case-insensitive substring), ranked by hit count.
-func recallCommand(archiveDir, arg string) {
+// With a leading -use flag, the top hits are also staged as an ephemeral
+// injection for the next request instead of being printed.
+func recallCommand(archiveDir, arg string, inject *[]Message) {
 	if strings.TrimSpace(arg) == "" {
-		fmt.Println("usage: /recall <terms...>        search archived turns (all terms must match)")
+		fmt.Println("usage: /recall [-use] <terms...>    search archived turns (all terms must match)")
+		fmt.Println("       -use also attaches the top hits as context for your next message")
 		return
+	}
+	use := false
+	if arg == "-use" || strings.HasPrefix(arg, "-use ") {
+		use = true
+		arg = strings.TrimSpace(strings.TrimPrefix(arg, "-use"))
 	}
 	terms := strings.Fields(strings.ToLower(arg))
 
@@ -243,9 +276,40 @@ func recallCommand(archiveDir, arg string) {
 			hits = hits[:topN]
 		}
 	}
-	for _, h := range hits {
-		fmt.Printf("--- %s (%s) ---\n%s\n", h.role, h.file, h.content)
+
+	if !use {
+		for _, h := range hits {
+			fmt.Printf("--- %s (%s) ---\n%s\n", h.role, h.file, h.content)
+		}
+		return
 	}
+
+	// Stage the hits as an ephemeral injection, bounded to a token budget
+	// so a burst of recalls cannot balloon the next prefill.
+	const injectBudget = 800
+	var b strings.Builder
+	b.WriteString("Excerpts recalled from this persona's archive (verbatim past turns):\n")
+	used, staged := 0, 0
+	for _, h := range hits {
+		excerpt := h.content
+		const maxExcerpt = 400
+		if len(excerpt) > maxExcerpt {
+			excerpt = excerpt[:maxExcerpt] + "..."
+		}
+		if used+estimateTokens(excerpt) > injectBudget {
+			break
+		}
+		fmt.Fprintf(&b, "[%s] %s\n", h.role, excerpt)
+		used += estimateTokens(excerpt)
+		staged++
+	}
+	if staged == 0 {
+		fmt.Println("(matches found but too long to inject; use /recall to view)")
+		return
+	}
+	*inject = []Message{{Role: "system", Content: b.String()}}
+	fmt.Printf("(%d excerpt%s staged as context for your next message; it clears after one send)\n",
+		staged, plural(staged))
 }
 
 // archivePathFor maps a session file path to its companion archive path in

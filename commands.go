@@ -41,7 +41,7 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 			*budget, estimateTokens(sess.Summary), *path)
 
 	case "recall":
-		recallCommand(filepath.Join(filepath.Dir(dir), "archive"), arg)
+		recallCommand(filepath.Join(filepath.Dir(dir), "archive"), arg, &sess.Inject)
 
 	case "summary":
 		if sess.Summary == "" {

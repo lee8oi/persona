@@ -26,8 +26,11 @@ func promptEstimate(msgs []Message) int {
 // request time rather than stored inside Messages, so it never interferes
 // with turn-pair trimming.
 func (s *Session) buildPrompt() []Message {
-	out := make([]Message, 0, len(s.Messages)+2)
+	out := make([]Message, 0, len(s.Messages)+len(s.Inject)+2)
 	out = append(out, Message{Role: "system", Content: s.System})
+	if len(s.Inject) > 0 {
+		out = append(out, s.Inject...)
+	}
 	if s.Summary != "" {
 		out = append(out, Message{
 			Role:    "system",
