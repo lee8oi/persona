@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -148,6 +149,103 @@ func archiveMarker(archivePath, note string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err = fmt.Fprintf(f, "%s %s\n", now, note)
 	return err
+}
+
+// ---------------------------------------------------------------------------
+// Archive recall (Commit 2)
+// ---------------------------------------------------------------------------
+
+// archiveHit is one matched archived message with its source label.
+type archiveHit struct {
+	file, role, content string
+	hits                int
+}
+
+// readArchiveLines returns all parsable lines from one archive file,
+// skipping torn/unparsable ones (a crash mid-append leaves a torn tail;
+// losing it is acceptable, the live copy still exists in that case) and
+// marker lines (human-readable boundaries).
+func readArchiveLines(path string) []archiveLine {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []archiveLine
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var al archiveLine
+		if json.Unmarshal([]byte(line), &al) != nil {
+			continue // torn tail or marker line: skip, never fail
+		}
+		out = append(out, al)
+	}
+	return out
+}
+
+// recallCommand searches the persona's archives for messages containing
+// ALL given terms (case-insensitive substring), ranked by hit count.
+func recallCommand(archiveDir, arg string) {
+	if strings.TrimSpace(arg) == "" {
+		fmt.Println("usage: /recall <terms...>        search archived turns (all terms must match)")
+		return
+	}
+	terms := strings.Fields(strings.ToLower(arg))
+
+	files, err := filepath.Glob(filepath.Join(archiveDir, "*.jsonl"))
+	if err != nil || len(files) == 0 {
+		fmt.Println("(no archived turns yet)")
+		return
+	}
+
+	// Dedup consecutive identical (role, content) pairs across the whole
+	// scan: crash-during-archive can legitimately duplicate a line.
+	var hits []archiveHit
+	total := 0
+	prevKey := ""
+	for _, f := range files {
+		for _, al := range readArchiveLines(f) {
+			key := al.Role + "\x00" + al.Content
+			if key == prevKey {
+				continue
+			}
+			prevKey = key
+			lower := strings.ToLower(al.Content)
+			matched := true
+			for _, t := range terms {
+				if !strings.Contains(lower, t) {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			total++
+			n := 0
+			for _, t := range terms {
+				n += strings.Count(lower, t)
+			}
+			hits = append(hits, archiveHit{file: filepath.Base(f), role: al.Role, content: al.Content, hits: n})
+		}
+	}
+	if total == 0 {
+		fmt.Println("(no matches in archive)")
+		return
+	}
+	sort.Slice(hits, func(i, j int) bool { return hits[i].hits > hits[j].hits })
+	const topN = 5
+	if total > topN {
+		fmt.Printf("(showing top %d of %d matches)\n", topN, total)
+		if len(hits) > topN {
+			hits = hits[:topN]
+		}
+	}
+	for _, h := range hits {
+		fmt.Printf("--- %s (%s) ---\n%s\n", h.role, h.file, h.content)
+	}
 }
 
 // archivePathFor maps a session file path to its companion archive path in

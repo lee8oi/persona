@@ -25,7 +25,8 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 	case "help":
 		fmt.Println(`/stats               session statistics
 /history [N]         show live messages (last N; default all)
-/summary             show current compaction summary
+/recall <terms...>  search archived turns (all terms must match)
+/summary            show current compaction summary
 /model <name>        switch model mid-conversation
 /save <name>         save a session copy and adopt it
 /new                 clear dialogue, keep persona, fresh session file
@@ -38,6 +39,9 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 		fmt.Printf("persona: %s   model: %s\nturns: %d   live tokens: ~%d / budget %d\nsummary tokens: ~%d\nfile: %s\n",
 			sess.Persona, *model, len(sess.Messages)/2, promptEstimate(sess.buildPrompt()),
 			*budget, estimateTokens(sess.Summary), *path)
+
+	case "recall":
+		recallCommand(filepath.Join(filepath.Dir(dir), "archive"), arg)
 
 	case "summary":
 		if sess.Summary == "" {
