@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -138,6 +140,78 @@ func initCommand(name, personasDir string) {
 	}
 	fmt.Printf("created: %s\n", path)
 	fmt.Printf("next: edit the file (system prompt + front matter), then run 'persona %s'\n", name)
+}
+
+// createCommand writes a persona file from a system prompt read from stdin
+// (interactive when the terminal is attached; piped otherwise), with
+// -model and -temperature overrides and an optional -edit pass through
+// $EDITOR. Completes the original spec where init only laid down a
+// template.
+func createCommand(name, personasDir, modelFlag, tempFlag string, edit bool) {
+	path := filepath.Join(personasDir, name+".md")
+	if _, err := os.Stat(path); err == nil {
+		fmt.Fprintf(os.Stderr, "already exists: %s\n", path)
+		os.Exit(1)
+	}
+	if err := os.MkdirAll(personasDir, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
+	// Interactive stdin prompt (TTY) or a piped prompt; Ctrl-D ends input.
+	stat, _ := os.Stdin.Stat()
+	if stat != nil && stat.Mode()&os.ModeCharDevice != 0 {
+		fmt.Printf("Enter the system prompt for %q (end with Ctrl-D):\n", name)
+	}
+	in := bufio.NewScanner(os.Stdin)
+	in.Buffer(make([]byte, 1024*1024), 8*1024*1024)
+	var lines []string
+	for in.Scan() {
+		lines = append(lines, in.Text())
+	}
+	if err := in.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "error reading stdin: %v\n", err)
+		os.Exit(1)
+	}
+	system := strings.TrimSpace(strings.Join(lines, "\n"))
+	if system == "" {
+		fmt.Fprintln(os.Stderr, "error: empty system prompt (nothing to create)")
+		os.Exit(1)
+	}
+
+	var b strings.Builder
+	b.WriteString("---\n")
+	b.WriteString("name: " + name + "\n")
+	b.WriteString("model: " + modelFlag + "\n")
+	if tempFlag != "" {
+		if _, perr := strconv.ParseFloat(tempFlag, 64); perr != nil {
+			fmt.Fprintf(os.Stderr, "error: bad temperature %q: %v\n", tempFlag, perr)
+			os.Exit(1)
+		}
+		b.WriteString("temperature: " + tempFlag + "\n")
+	}
+	b.WriteString("---\n\n")
+	b.WriteString(system)
+	b.WriteString("\n")
+
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("created: %s\n", path)
+
+	if edit {
+		editor := os.Getenv("EDITOR")
+		if editor == "" {
+			editor = "vi"
+		}
+		cmd := exec.Command(editor, path)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "[warn] editor exited with %v; file kept: %s\n", err, path)
+		}
+	}
+	fmt.Printf("next: run 'persona %s' to start chatting\n", name)
 }
 
 // sessionsCommand lists a persona's session files, newest first, with turn

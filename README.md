@@ -54,6 +54,11 @@ A persona is a text file with optional key: value front matter, followed by the 
 
     persona init marcus
 
+or, without editing a template afterwards, from a system prompt piped or typed on stdin:
+
+    printf 'You are Ada, a laconic systems engineer.' | persona create ada -model qwen3:8b -temperature 0.5
+    persona create ada -edit          # same, then open the file in $EDITOR
+
 Output:
 
     created: /home/lee8oi/.config/persona/personas/marcus.md

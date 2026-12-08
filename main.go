@@ -12,7 +12,11 @@
 //
 //	persona                          show help and list personas
 //	persona list                     list personas with session counts
-//	persona init <name>              create a starter persona file
+//
+// //	persona init <name>              create a starter persona file
+//
+//	persona create <name>            create a persona from a stdin system prompt
+//	                                  flags: -model <tag>, -temperature <t>, -edit
 //	persona sessions [<name>]        list sessions for a persona (or all)
 //	persona <name>                   resume the latest session
 //	persona <name> -new              start a fresh session
@@ -58,6 +62,18 @@ func main() {
 			os.Exit(1)
 		}
 		initCommand(args[1], personasDir)
+		return
+	case "create":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: persona create <name> [-model tag] [-temperature t] [-edit]")
+			os.Exit(1)
+		}
+		cfs := flag.NewFlagSet("persona create", flag.ExitOnError)
+		cModel := cfs.String("model", "qwen3:8b", "model tag for the persona")
+		cTemp := cfs.String("temperature", "", "sampling temperature (omit for server default)")
+		cEdit := cfs.Bool("edit", false, "open $EDITOR on the created file")
+		cfs.Parse(args[2:])
+		createCommand(args[1], personasDir, *cModel, *cTemp, *cEdit)
 		return
 	case "sessions":
 		if len(args) > 2 {
