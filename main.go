@@ -145,6 +145,18 @@ func main() {
 		model = sess.Model // honor the session's recorded model unless overridden
 	}
 
+	// Persona files are the source of truth for the system prompt: refresh
+	// resumed sessions from the current file so edits to marcus.md (etc.)
+	// reach existing sessions instead of freezing the stored copy. A note
+	// is printed only when the stored prompt actually differed, so silent
+	// agreement costs nothing.
+	if resumed {
+		if sess.System != p.System {
+			fmt.Printf("[note] system prompt refreshed from persona file (stored copy was different)\n")
+		}
+		sess.System = p.System
+	}
+
 	if resumed {
 		fmt.Printf("persona %s, resuming %s (%d turns)\n", p.Name, filepath.Base(sessionPath), len(sess.Messages)/2)
 	} else {

@@ -139,7 +139,7 @@ CPU-only prefill of a large prompt can take tens of seconds, and reasoning model
 
 ## Sessions and Compaction
 
-Sessions are saved as JSON after every exchange, so an unexpected exit loses nothing. Each session stores the persona name, model, system prompt, rolling summary, and full dialogue history.
+Sessions are saved as JSON after every exchange, so an unexpected exit loses nothing. Each session stores the persona name, model, system prompt, rolling summary, and full dialogue history. On resume, the stored system prompt is refreshed from the current persona file (so edits to a persona reach existing sessions); a note is printed when the stored copy differed.
 
 Session filenames are timestamps (2006-01-02-150405.json), which sort chronologically; a bare resume picks the newest. Session copies made with /save carry a timestamp prefix plus the given name (for example 2026-10-19-153000-notes.json) so that every file in the sessions directory keeps the same chronological sort order. Sessions listed with persona sessions appear newest first, with turn counts and a preview of the first user message.
 
