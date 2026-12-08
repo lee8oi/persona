@@ -26,11 +26,12 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 		fmt.Println(`/stats               session statistics
 /history [N]         show live messages (last N; default all)
 /recall <terms...>  search archived turns (all terms must match)
+/recall -use ...     stage top hits as context for your next message
 /summary            show current compaction summary
-/model <name>        switch model mid-conversation
-/save <name>         save a session copy and adopt it
-/new                 clear dialogue, keep persona, fresh session file
-/quit                save and exit`)
+/model <name>       switch model mid-conversation
+/save <name>        save a session copy and adopt it
+/new                clear dialogue, keep persona, fresh session file
+/quit               save and exit`)
 
 	case "quit", "exit", "bye":
 		return true

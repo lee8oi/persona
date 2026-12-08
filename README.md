@@ -119,6 +119,8 @@ Once a session is running, slash commands are available:
 
     /stats              session statistics (turns, token estimate, file path)
     /history [N]        show live messages (last N; default all)
+    /recall <terms...>  search archived turns (all terms must match)
+    /recall -use ...    stage top hits as context for your next message
     /summary            show the current compaction summary
     /model <name>       switch model mid-conversation
     /save <name>        save a session copy and adopt it
@@ -127,7 +129,19 @@ Once a session is running, slash commands are available:
 
 Plain input lines are sent to the model; empty lines are ignored.
 
-/history prints the live dialogue with role headers. It reports what the model currently sees, not the full lifetime of the conversation: turns hidden by a smaller N, and any turns evicted by trimming, are disclosed in footers. Evicted turns are only recoverable through the compaction summary (see below); /history says so explicitly when they are not.
+/history prints the live dialogue with role headers. It reports what the model currently sees, not the full lifetime of the conversation: turns hidden by a smaller N, and any turns evicted by trimming, are disclosed in footers. Evicted turns are archived verbatim (see Archive and Recall) and retrievable via /recall; turns evicted before archiving existed are not recoverable, and /history says so.
+
+## Archive and Recall
+
+Nothing a user says is destroyed by the program. Every message that leaves the live session — evicted by trimming, or discarded by /new — is first appended verbatim to a per-session JSONL archive:
+
+    ~/.local/share/persona/<name>/archive/<session-stem>.jsonl
+
+Each line is one message as {"time": ..., "role": ..., "content": ...}, where time records when the message was archived. /new writes a session-boundary marker line after archiving the dialogue. Archive writes are fsync'd and always happen before the live session changes (archive-first ordering): a crash mid-sequence can duplicate an archived line but can never lose one, and the trim path aborts the run rather than drop unarchived turns. Session files themselves are saved atomically (temp file + rename), so a crash mid-save cannot truncate them.
+
+/recall <terms...> searches all of a persona's archives for messages containing every term (case-insensitive substring), ranked by hit count, showing the top 5 with role and source file. Torn lines from an interrupted append and marker lines are skipped; consecutive duplicates from crash-during-archive are collapsed.
+
+/recall -use <terms...> additionally stages the top hits as context for your next message instead of only printing them. The staged excerpts are bounded (roughly 800 tokens total, 400 characters per excerpt), ride along with exactly one outgoing request, and are never written to the session file — the archive remains the verbatim record. If the send fails, the staging survives so your retried message still carries it.
 
 ## Thinking Indicator
 
@@ -143,7 +157,7 @@ Sessions are saved as JSON after every exchange, so an unexpected exit loses not
 
 Session filenames are timestamps (2006-01-02-150405.json), which sort chronologically; a bare resume picks the newest. Session copies made with /save carry a timestamp prefix plus the given name (for example 2026-10-19-153000-notes.json) so that every file in the sessions directory keeps the same chronological sort order. Sessions listed with persona sessions appear newest first, with turn counts and a preview of the first user message.
 
-Live history is capped at the token budget (default ~16000 tokens). Trimming happens only after a successful reply, so a failed exchange never discards history. When the cap is exceeded, the oldest user/assistant pairs are evicted. With -compact, evicted pairs are merged into a running summary by the same model, preserving facts, decisions, and unresolved questions at a fraction of the token cost. Without it, evicted turns are simply dropped. Either way, the session records an all-time eviction count so /history can disclose how much is no longer live.
+Live history is capped at the token budget (default ~16000 tokens). Trimming happens only after a successful reply, so a failed exchange never discards history. When the cap is exceeded, the oldest user/assistant pairs are evicted. With -compact, evicted pairs are merged into a running summary by the same model, preserving facts, decisions, and unresolved questions at a fraction of the token cost. Without it, evicted turns are simply dropped from the live context — but first they are appended verbatim to the archive (see Archive and Recall), so nothing is lost. Either way, the session records an all-time eviction count so /history can disclose how much is no longer live.
 
 Token counts are estimated at ~4 characters per token, which is deliberately conservative for English prose.
 
