@@ -168,6 +168,12 @@ type archiveLine struct {
 // /rebuild-summary. Small enough that prefill stays tolerable on CPU
 // inference (each chunk is one complete() call costing roughly a minute),
 // large enough that an archive of a few thousand tokens is one chunk.
+//
+// Accepted trade-off: this budget intentionally sits far below the
+// 10-minute per-request complete() deadline. If inference slows enough
+// that a ~2000-token chunk could approach that cap, the chunk fails and
+// rebuildSummary aborts keeping the old summary — degradation is safe,
+// not silent corruption.
 const rebuildChunkBudget = 2000
 
 // packChunks splits messages into chunks within the rebuildChunkBudget,

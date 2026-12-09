@@ -32,13 +32,13 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
 	sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
 	exit 0
 fi
-if [ "${1:-}" = "--reset" ]; then
-	rm -f "$STATE_FILE"
-	echo "snapshot reset: this run re-baselines line counts"
-fi
 if [ $# -gt 1 ]; then
 	echo "usage: $(basename "$0") [--reset]" >&2
 	exit 2
+fi
+if [ "${1:-}" = "--reset" ]; then
+	rm -f "$STATE_FILE"
+	echo "snapshot reset: this run re-baselines line counts"
 fi
 
 # ---------------------------------------------------------------------------

@@ -13,7 +13,7 @@
 //	persona                          show help and list personas
 //	persona list                     list personas with session counts
 //
-// //	persona init <name>              create a starter persona file
+//	persona init <name>              create a starter persona file
 //
 //	persona create <name>            create a persona from a stdin system prompt
 //	                                  flags: -model <tag>, -temperature <t>, -edit
@@ -27,7 +27,8 @@
 // Session files may be resumed by absolute path, cwd-relative path, or bare
 // filename (resolved against the persona's sessions directory).
 //
-// REPL commands: /help /stats /summary /model <name> /save <name> /new /quit
+// REPL commands: /help /stats /history /recall /summary /rebuild-summary
+// /model /save /new /quit
 package main
 
 import (
