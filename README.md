@@ -14,6 +14,8 @@ Built for CPU-only local inference workflows: streaming replies with a live thin
 - In-REPL message history viewing with eviction disclosure
 - Token-budget trimming with optional summarization of evicted history
 - Mid-conversation model switching with history carried over
+- -version flag reporting the binary's version
+- check.sh health check verifying archive integrity and growth
 - No external dependencies; Go standard library only
 
 ## Requirements
@@ -23,19 +25,34 @@ Built for CPU-only local inference workflows: streaming replies with a live thin
 
 ## Build
 
-    go mod init persona
+Build with the gate script (gofmt check, go vet, then build):
+
+    ./build.sh
+
+With a bare toolchain, the equivalent is:
+
     go build -o persona .
 
 Optionally install somewhere on PATH:
 
     sudo cp persona /usr/local/bin/
 
+### Soak-test health check
+
+check.sh verifies the archive's losslessness invariants from the outside, on real data: every archive line must parse as a valid archived message or session-end marker, per-file message counts must never shrink between runs (snapshotted in check.state next to the script, gitignored), and the installed binary must respond to -version with a reachable Ollama and the default model present. Exit code 0 means healthy.
+
+    ./check.sh            run all checks and write the snapshot
+    ./check.sh --reset    discard the snapshot and re-baseline
+
 ## Directory Layout
 
     ~/.config/persona/personas/          persona definition files (*.md)
     ~/.local/share/persona/<name>/sessions/   per-persona session history (*.json)
+    ~/.local/share/persona/<name>/archive/    verbatim archive of evicted turns (*.jsonl)
 
 Directories are created automatically as needed.
+
+The repository itself holds source, go.mod, README.md, build.sh, and check.sh; persona files and session data (including archives) live outside it, and check.state is a generated, gitignored snapshot.
 
 ## Source Layout
 
@@ -142,6 +159,8 @@ Nothing a user says is destroyed by the program. Every message that leaves the l
     ~/.local/share/persona/<name>/archive/<session-stem>.jsonl
 
 Each line is one message as {"time": ..., "role": ..., "content": ...}, where time records when the message was archived. /new writes a session-boundary marker line after archiving the dialogue. Archive writes are fsync'd and always happen before the live session changes (archive-first ordering): a crash mid-sequence can duplicate an archived line but can never lose one, and the trim path aborts the run rather than drop unarchived turns. Session files themselves are saved atomically (temp file + rename), so a crash mid-save cannot truncate them.
+
+Network hangs are bounded too: the server must accept a connection (10s) and send response headers (30s) promptly — a healthy local Ollama is near-instant, so a slow header means a wedged server, and the exchange fails with the turn rolled back rather than hanging the REPL forever. Streaming replies themselves have no overall deadline, since a legitimate reply runs as long as the model keeps generating; non-streaming calls (compaction, /rebuild-summary) carry a generous 10-minute cap that absorbs slow CPU prefill.
 
 /recall <terms...> searches all of a persona's archives for messages containing every term (case-insensitive substring), ranked by hit count, showing the top 5 with role and source file. Torn lines from an interrupted append and marker lines are skipped; consecutive duplicates from crash-during-archive are collapsed.
 
