@@ -22,6 +22,7 @@
 //	persona <name> -new              start a fresh session
 //	persona <name> -resume <file>    resume a specific session file
 //	persona <name> -model <tag>      override the persona's model
+//	persona -version                 print the binary's version
 //
 // Session files may be resumed by absolute path, cwd-relative path, or bare
 // filename (resolved against the persona's sessions directory).
@@ -39,6 +40,11 @@ import (
 	"time"
 )
 
+// version is the persona binary's version. Bump it when completing a
+// meaningful unit of work (a shipped feature or fix); it is compiled in
+// and shown by 'persona -version'.
+const version = "1.0.0"
+
 func main() {
 	home, _ := os.UserHomeDir()
 	personasDir := filepath.Join(home, ".config", "persona", "personas")
@@ -52,6 +58,9 @@ func main() {
 	switch args[0] {
 	case "help", "-h", "--help":
 		printUsage(personasDir, dataRoot)
+		return
+	case "-version", "--version":
+		fmt.Println(version)
 		return
 	case "list":
 		listCommand(personasDir, dataRoot)

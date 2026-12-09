@@ -134,7 +134,7 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 
 // printUsage shows top-level usage and delegates to listCommand.
 func printUsage(personasDir, dataRoot string) {
-	fmt.Printf(`persona - multi-persona Ollama chat wrapper
+	fmt.Printf(`persona %s - multi-persona Ollama chat wrapper
 
 usage:
   persona                          show this help and list personas
@@ -148,11 +148,12 @@ usage:
                                       or bare filename resolved against
                                       the persona's sessions dir)
   persona <name> -model <tag>      override the persona's model
+  persona -version                 print the binary's version
 
 personas:  %s
 sessions:  %s
 
 personas:
-`, personasDir, dataRoot)
+`, version, personasDir, dataRoot)
 	listCommand(personasDir, dataRoot)
 }

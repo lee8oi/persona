@@ -92,6 +92,7 @@ If a file declares a name that differs from its filename, session storage follow
     persona <name> -new              start a fresh session
     persona <name> -resume <file>    resume a specific session file
     persona <name> -model <tag>      override the persona's model
+    persona -version                 print the binary's version
 
 Examples:
 
