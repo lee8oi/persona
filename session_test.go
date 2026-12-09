@@ -48,6 +48,22 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	}
 }
 
+// TestSaveUnwritablePathErrors pins the failure mode the REPL loop treats
+// as exit-grade since the mid-loop save check: Save must return a real
+// error when the target cannot be written.
+func TestSaveUnwritablePathErrors(t *testing.T) {
+	dir := t.TempDir()
+	// A read-only parent directory makes the temp-file write inside Save fail.
+	ro := filepath.Join(dir, "ro")
+	if err := os.Mkdir(ro, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	s := &Session{Persona: "p", Model: "m", System: "s"}
+	if err := s.Save(filepath.Join(ro, "s.json")); err == nil {
+		t.Error("Save to a read-only directory must error")
+	}
+}
+
 func TestSaveOverwriteAtomic(t *testing.T) {
 	// A save over an existing file must leave either the old or the new
 	// complete file, never a truncated mix. Temp+rename guarantees this;

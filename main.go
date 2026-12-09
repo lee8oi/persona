@@ -234,7 +234,11 @@ func main() {
 			fmt.Printf("[context trimmed: %d turns evicted and archived]\n", len(evicted))
 		}
 
-		sess.Save(sessionPath) // crash-safe: persist after every exchange
+		if err := sess.Save(sessionPath); err != nil {
+			fmt.Fprintf(os.Stderr, "[error] session save failed: %v\n", err)
+			fmt.Fprintln(os.Stderr, "refusing to continue without persistence; exiting (session may be missing the last exchange)")
+			os.Exit(1)
+		}
 	}
 
 	if err := sess.Save(sessionPath); err != nil {
