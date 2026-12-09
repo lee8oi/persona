@@ -279,16 +279,19 @@ func TestRecallUseStagesInject(t *testing.T) {
 		t.Errorf("AND-match violation: staged %v on non-matching terms", inject)
 	}
 
-	// Multibyte content longer than the 400-byte excerpt cap must stage a
+	// Multibyte content longer than the multi-excerpt clip cap must stage a
 	// rune-boundary-safe excerpt: valid UTF-8, ending in the ellipsis.
-	// All runes are 3-byte so a naive byte cut at 400 lands mid-rune (400 % 3 != 0).
-	long := "存储问题。" + strings.Repeat("详细记录", 60) // well over 400 bytes
-	seedLong := `{"time":"t","role":"user","content":"` + long + `"}`
+	// All runes are 3-byte so a naive byte cut at the cap (2000; 2000 % 3
+	// != 0) lands mid-rune. Needs TWO matching messages so staging takes
+	// the clipped multi-hit path; a single hit stages whole.
+	long := "存储问题。" + strings.Repeat("详细记录", 500) // well over 2000 bytes
+	seedLong := `{"time":"t","role":"user","content":"` + long + `"}` + "\n" +
+		`{"time":"t","role":"assistant","content":"` + long + `"}` + "\n"
 	f, err := os.OpenFile(filepath.Join(dir, "2026-12-09-120000.jsonl"), os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.Write(append([]byte(seedLong), '\n')); err != nil {
+	if _, err := f.WriteString(seedLong); err != nil {
 		f.Close()
 		t.Fatal(err)
 	}
@@ -297,12 +300,34 @@ func TestRecallUseStagesInject(t *testing.T) {
 	inject = nil
 	recallCommand(dir, "-use 详细记录", &inject)
 	if len(inject) == 0 {
-		t.Fatal("long multibyte excerpt not staged")
+		t.Fatal("long multibyte excerpts not staged")
 	}
 	if !utf8.ValidString(inject[0].Content) {
 		t.Errorf("staged excerpt is not valid UTF-8 (rune split): %q", inject[0].Content[len(inject[0].Content)-100:])
 	}
 	if !strings.Contains(inject[0].Content, "存储问题。") || !strings.HasSuffix(strings.TrimSpace(inject[0].Content), "...") {
 		t.Errorf("staged excerpt unexpectedly truncated/altered: %q", inject[0].Content[len(inject[0].Content)-40:])
+	}
+
+	// Single-hit staging: a long matching message must be staged WHOLE,
+	// not head-clipped. The verbose-persona scenario from the soak: the
+	// payload of a substantive reply lives past any reasonable excerpt
+	// cap, so the sole hit rides in full (bounded by injectBudget).
+	dir2 := t.TempDir()
+	solo := "intro preamble padding " + strings.Repeat("detail ", 700) + "THE BOOK LIST PAYLOAD"
+	seedSolo := `{"time":"t","role":"assistant","content":"` + solo + `"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir2, "2026-12-09-120000.jsonl"), []byte(seedSolo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inject = nil
+	recallCommand(dir2, "-use preamble", &inject)
+	if len(inject) == 0 {
+		t.Fatal("single long hit not staged")
+	}
+	if !strings.Contains(inject[0].Content, "THE BOOK LIST PAYLOAD") {
+		t.Error("single-hit excerpt was clipped: the payload past the old cap must stage whole")
+	}
+	if strings.Contains(inject[0].Content, "...") {
+		t.Error("single-hit whole staging must not append a truncation ellipsis")
 	}
 }

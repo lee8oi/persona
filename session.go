@@ -379,21 +379,34 @@ func recallCommand(archiveDir, arg string, inject *[]Message) {
 
 	// Stage the hits as an ephemeral injection, bounded to a token budget
 	// so a burst of recalls cannot balloon the next prefill.
-	const injectBudget = 800
+	// Soak-calibrated: a single hit is staged whole (the anti-balloon
+	// rationale barely applies with one message, and verbose personas like
+	// marcus routinely write multi-KB replies whose payload lives well
+	// past the old 400-byte cap — head-only clipping amputated the very
+	// content the recall was for). Multi-hit staging clips per excerpt at
+	// a more generous cap, and the total inject budget still bounds the
+	// whole injection.
+	const injectBudget = 3000
+	const maxMultiExcerpt = 2000
+	clip := func(s string) string {
+		if len(s) <= maxMultiExcerpt {
+			return s
+		}
+		// Trim to a rune boundary so multi-byte runes are not
+		// split, which would inject invalid UTF-8 into the prompt.
+		cut := maxMultiExcerpt
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut] + "..."
+	}
 	var b strings.Builder
 	b.WriteString("Excerpts recalled from this persona's archive (verbatim past turns):\n")
 	used, staged := 0, 0
 	for _, h := range hits {
 		excerpt := h.content
-		const maxExcerpt = 400
-		if len(excerpt) > maxExcerpt {
-			// Trim to a rune boundary so multi-byte runes are not
-			// split, which would inject invalid UTF-8 into the prompt.
-			cut := maxExcerpt
-			for cut > 0 && !utf8.RuneStart(excerpt[cut]) {
-				cut--
-			}
-			excerpt = excerpt[:cut] + "..."
+		if len(hits) > 1 {
+			excerpt = clip(excerpt)
 		}
 		if used+estimateTokens(excerpt) > injectBudget {
 			break
