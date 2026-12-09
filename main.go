@@ -44,7 +44,7 @@ import (
 // version is the persona binary's version. Bump it when completing a
 // meaningful unit of work (a shipped feature or fix); it is compiled in
 // and shown by 'persona -version'.
-const version = "1.0.7"
+const version = "1.0.8"
 
 func main() {
 	home, _ := os.UserHomeDir()
