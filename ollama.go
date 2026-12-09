@@ -29,15 +29,24 @@ type api struct {
 // Timeout budgets. CPU prefill of a long prompt on qwen3:8b can take a few
 // minutes, and replies stream for as long as the model keeps generating, so:
 //
-//   - dial/header deadlines are short: a healthy local server connects and
-//     sends response headers near-instantly, so a slow header is a wedge.
-//   - the overall deadline on complete() (non-streaming) is generous, since
-//     it must absorb prefill plus generation of the whole response body.
+//   - the dial deadline is short: connection to a healthy local server
+//     is near-instant, so a slow dial is a wedge.
+//   - the response-header deadline must absorb model load plus FULL CPU
+//     prefill: Ollama's streaming responses send headers only when the
+//     first token is ready, so the pre-header window includes the whole
+//     prefill of the entire assembled prompt. The original 30s assumed
+//     "headers arrive near-instantly", which held for test harnesses but
+//     not for real resumed sessions (soak incident: two-month session,
+//     first send deterministically timed out; retry did too, since trim
+//     only bounds the prompt AFTER a successful reply). Aligned with
+//     completeCallLimit, the ceiling for the phases that must absorb
+//     full prefill.
 //   - streaming bodies have no overall deadline: a healthy reply may run
-//     arbitrarily long; only the pre-response phases are bounded.
+//     arbitrarily long; only the pre-connection and prefill phases are
+//     bounded.
 const (
 	dialTimeout         = 10 * time.Second
-	responseHeaderLimit = 30 * time.Second
+	responseHeaderLimit = completeCallLimit
 	completeCallLimit   = 10 * time.Minute
 )
 
