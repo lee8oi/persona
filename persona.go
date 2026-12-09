@@ -102,14 +102,16 @@ func listCommand(personasDir, dataRoot string) {
 			continue
 		}
 		sdir := filepath.Join(dataRoot, p.Name, "sessions")
-		n, latest := 0, ""
+		n := 0
+		latestPath, _ := findLatestSession(sdir)
+		latest := ""
+		if latestPath != "" {
+			latest = filepath.Base(latestPath)
+		}
 		if ents, serr := os.ReadDir(sdir); serr == nil {
 			for _, se := range ents {
 				if !se.IsDir() && strings.HasSuffix(se.Name(), ".json") {
 					n++
-					if se.Name() > latest {
-						latest = se.Name()
-					}
 				}
 			}
 		}
