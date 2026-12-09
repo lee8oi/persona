@@ -228,7 +228,7 @@ func rebuildSummary(a api, model, archivePath string) (string, error) {
 // previous summary: a rebuild is an explicit user action whose partial
 // results must not masquerade as complete.
 func summarizeChunk(a api, model string, chunk []Message, prev string) (string, error) {
-	const sys = "You are a conversation archivist. Merge the conversation excerpt into the previous summary, if any. Preserve personal facts, decisions, names, commitments, and unresolved questions. Write in third person, at most ~400 words. Output only the summary."
+	const sys = archivistSysPrompt
 
 	var b strings.Builder
 	if prev != "" {

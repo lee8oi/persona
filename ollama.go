@@ -179,8 +179,14 @@ func complete(a api, model string, msgs []Message) (string, error) {
 // summarize merges evicted turns into the existing rolling summary so the
 // persona retains early dialogue without paying verbatim-token cost. On
 // failure it returns the previous summary unchanged (never data loss).
+
+// archivistSysPrompt is the single shared system prompt for all summary
+// generation: incremental compaction (summarize) and /rebuild-summary
+// chunk roll-forward (summarizeChunk) must stay in lockstep.
+const archivistSysPrompt = "You are a conversation archivist. Merge the conversation excerpt into the previous summary, if any. Preserve personal facts, decisions, names, commitments, and unresolved questions. Write in third person, at most ~400 words. Output only the summary."
+
 func summarize(a api, model string, evicted []Message, prev string) string {
-	const sys = "You are a conversation archivist. Merge the conversation excerpt into the previous summary, if any. Preserve personal facts, decisions, names, commitments, and unresolved questions. Write in third person, at most ~400 words. Output only the summary."
+	const sys = archivistSysPrompt
 
 	var b strings.Builder
 	if prev != "" {
