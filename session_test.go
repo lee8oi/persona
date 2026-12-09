@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // ---------------------------------------------------------------------------
@@ -276,5 +277,32 @@ func TestRecallUseStagesInject(t *testing.T) {
 	recallCommand(dir, "widget nonexistentterm", &inject) // AND-match must fail
 	if len(inject) != 0 {
 		t.Errorf("AND-match violation: staged %v on non-matching terms", inject)
+	}
+
+	// Multibyte content longer than the 400-byte excerpt cap must stage a
+	// rune-boundary-safe excerpt: valid UTF-8, ending in the ellipsis.
+	// All runes are 3-byte so a naive byte cut at 400 lands mid-rune (400 % 3 != 0).
+	long := "存储问题。" + strings.Repeat("详细记录", 60) // well over 400 bytes
+	seedLong := `{"time":"t","role":"user","content":"` + long + `"}`
+	f, err := os.OpenFile(filepath.Join(dir, "2026-12-09-120000.jsonl"), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(append([]byte(seedLong), '\n')); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	inject = nil
+	recallCommand(dir, "-use 详细记录", &inject)
+	if len(inject) == 0 {
+		t.Fatal("long multibyte excerpt not staged")
+	}
+	if !utf8.ValidString(inject[0].Content) {
+		t.Errorf("staged excerpt is not valid UTF-8 (rune split): %q", inject[0].Content[len(inject[0].Content)-100:])
+	}
+	if !strings.Contains(inject[0].Content, "存储问题。") || !strings.HasSuffix(strings.TrimSpace(inject[0].Content), "...") {
+		t.Errorf("staged excerpt unexpectedly truncated/altered: %q", inject[0].Content[len(inject[0].Content)-40:])
 	}
 }

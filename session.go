@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // ---------------------------------------------------------------------------
@@ -380,7 +381,13 @@ func recallCommand(archiveDir, arg string, inject *[]Message) {
 		excerpt := h.content
 		const maxExcerpt = 400
 		if len(excerpt) > maxExcerpt {
-			excerpt = excerpt[:maxExcerpt] + "..."
+			// Trim to a rune boundary so multi-byte runes are not
+			// split, which would inject invalid UTF-8 into the prompt.
+			cut := maxExcerpt
+			for cut > 0 && !utf8.RuneStart(excerpt[cut]) {
+				cut--
+			}
+			excerpt = excerpt[:cut] + "..."
 		}
 		if used+estimateTokens(excerpt) > injectBudget {
 			break
