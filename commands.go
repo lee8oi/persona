@@ -86,6 +86,13 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 			break
 		}
 		sess.Summary = newSum
+		// Persist at once: a rebuild is minutes of model work, and the
+		// final-exit save only runs on a clean quit — a crash or terminal
+		// close before the next exchange would otherwise discard it.
+		if err := sess.Save(*path); err != nil {
+			fmt.Fprintf(os.Stderr, "[error] session save failed after rebuild: %v (summary kept in memory only)\n", err)
+			break
+		}
 		fmt.Println("(summary rebuilt from archive; /summary to view)")
 
 	case "model":
