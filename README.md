@@ -123,6 +123,7 @@ Once a session is running, slash commands are available:
     /recall <terms...>  search archived turns (all terms must match)
     /recall -use ...    stage top hits as context for your next message
     /summary            show the current compaction summary
+    /rebuild-summary    regenerate the summary from archived turns
     /model <name>       switch model mid-conversation
     /save <name>        save a session copy and adopt it
     /new                clear dialogue, keep persona, fresh session file
@@ -131,6 +132,8 @@ Once a session is running, slash commands are available:
 Plain input lines are sent to the model; empty lines are ignored.
 
 /history prints the live dialogue with role headers. It reports what the model currently sees, not the full lifetime of the conversation: turns hidden by a smaller N, and any turns evicted by trimming, are disclosed in footers. Evicted turns are archived verbatim (see Archive and Recall) and retrievable via /recall; turns evicted before archiving existed are not recoverable, and /history says so.
+
+/rebuild-summary regenerates the session's rolling summary from scratch, using the archived verbatim turns as the only input. This repairs a summary after a failed compaction (which keeps the previous summary and warns) and also makes summarization retroactive: a session run without -compact can gain a summary afterwards. The command asks first — a rebuild is a sequence of model calls, one per ~2000-token chunk of archive, which can take minutes on CPU inference — and replaces the summary only if every chunk succeeds. Any failure aborts and keeps the previous summary untouched. Sessions whose evicted turns predate archiving cannot be rebuilt; the command says so when nothing is archived.
 
 ## Archive and Recall
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,7 +17,9 @@ import (
 // handleCommand processes slash commands; returns true when the loop should
 // exit. It receives a **Session so that /new can rebind the caller's
 // session pointer, and *string for model so that /model can update it.
-func handleCommand(line string, sessPtr **Session, path *string, model *string, budget *int, dir string) bool {
+// The REPL's buffered stdin scanner is passed in so interactive prompts
+// (like /rebuild-summary's confirm) consume piped input correctly.
+func handleCommand(line string, sessPtr **Session, path *string, model *string, budget *int, dir string, a api, in *bufio.Scanner) bool {
 	cmd, arg, _ := strings.Cut(strings.TrimPrefix(line, "/"), " ")
 	sess := *sessPtr
 
@@ -28,6 +31,7 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 /recall <terms...>  search archived turns (all terms must match)
 /recall -use ...     stage top hits as context for your next message
 /summary            show current compaction summary
+/rebuild-summary    regenerate the summary from archived turns
 /model <name>       switch model mid-conversation
 /save <name>        save a session copy and adopt it
 /new                clear dialogue, keep persona, fresh session file
@@ -50,6 +54,39 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 		} else {
 			fmt.Println(sess.Summary)
 		}
+
+	case "rebuild-summary":
+		// Confirm first: a rebuild is a sequence of LLM calls that can
+		// run for minutes on CPU inference and replaces the summary
+		// wholesale. Refusal leaves everything untouched. Confirmation
+		// must read from the REPL's scanner: the REPL buffers stdin
+		// ahead, so fmt.Scanln on os.Stdin races the buffer and misses
+		// piped input entirely.
+		apath := archivePathFor(*path)
+		lines := readArchiveLines(apath)
+		if len(lines) == 0 {
+			fmt.Println("(nothing archived for this session; a rebuild needs archived turns)")
+			break
+		}
+		msgs := make([]Message, 0, len(lines))
+		for _, al := range lines {
+			msgs = append(msgs, Message{Role: al.Role, Content: al.Content})
+		}
+		nChunks := len(packChunks(msgs))
+		fmt.Printf("rebuild summary from %d archived turn(s)? this makes %d model call(s) and may take a while [y/N]: ",
+			len(msgs), nChunks)
+		if !scanlnConfirm(in) {
+			fmt.Println("(rebuild cancelled)")
+			break
+		}
+		newSum, err := rebuildSummary(a, *model, apath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[error] %v\n", err)
+			fmt.Println("(previous summary kept)")
+			break
+		}
+		sess.Summary = newSum
+		fmt.Println("(summary rebuilt from archive; /summary to view)")
 
 	case "model":
 		if arg == "" {
@@ -130,6 +167,17 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 		fmt.Printf("unknown command: /%s (try /help)\n", cmd)
 	}
 	return false
+}
+
+// scanlnConfirm reads one line from the REPL's scanner and reports whether
+// the user answered affirmatively (y/yes, any case). Empty or anything else
+// declines.
+func scanlnConfirm(in *bufio.Scanner) bool {
+	if !in.Scan() {
+		return false
+	}
+	answer := strings.ToLower(strings.TrimSpace(in.Text()))
+	return answer == "y" || answer == "yes"
 }
 
 // printUsage shows top-level usage and delegates to listCommand.

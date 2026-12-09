@@ -160,7 +160,93 @@ type archiveLine struct {
 	Content string `json:"content"`
 }
 
-// archiveMarker writes a human-readable session-boundary line marking a
+// ---------------------------------------------------------------------------
+// Summary rebuild
+
+// rebuildChunkBudget is the token budget per summarization chunk of
+// /rebuild-summary. Small enough that prefill stays tolerable on CPU
+// inference (each chunk is one complete() call costing roughly a minute),
+// large enough that an archive of a few thousand tokens is one chunk.
+const rebuildChunkBudget = 2000
+
+// packChunks splits messages into chunks within the rebuildChunkBudget,
+// preserving order. Exposed so the /rebuild-summary confirm prompt can
+// show the true chunk count the rebuild will make.
+func packChunks(msgs []Message) [][]Message {
+	var chunks [][]Message
+	var cur []Message
+	curTokens := 0
+	for _, m := range msgs {
+		cost := estimateTokens(m.Content) + 4
+		if curTokens+cost > rebuildChunkBudget && len(cur) > 0 {
+			chunks = append(chunks, cur)
+			cur = nil
+			curTokens = 0
+		}
+		cur = append(cur, m)
+		curTokens += cost
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, cur)
+	}
+	return chunks
+}
+
+// rebuildSummary regenerates a session's rolling summary from scratch using
+// the archived verbatim turns as the only input. Archived messages are packed
+// into chunks of roughly rebuildChunkBudget tokens; the summary rolls forward
+// through the chunks with the same archivist prompt that incremental
+// compaction uses. All-or-nothing: on any failure the caller keeps the old
+// summary, because a partially rebuilt summary is worse than a stale one.
+func rebuildSummary(a api, model, archivePath string) (string, error) {
+	lines := readArchiveLines(archivePath)
+	if len(lines) == 0 {
+		return "", fmt.Errorf("no archived turns to rebuild from (archive empty or missing)")
+	}
+	msgs := make([]Message, 0, len(lines))
+	for _, al := range lines {
+		msgs = append(msgs, Message{Role: al.Role, Content: al.Content})
+	}
+	chunks := packChunks(msgs)
+
+	summary := ""
+	for i, ch := range chunks {
+		fmt.Printf("[rebuilding summary: chunk %d/%d (%d turns)]\n", i+1, len(chunks), len(ch))
+		next, err := summarizeChunk(a, model, ch, summary)
+		if err != nil {
+			return "", fmt.Errorf("chunk %d/%d failed: %w", i+1, len(chunks), err)
+		}
+		summary = next
+	}
+	return summary, nil
+}
+
+// summarizeChunk merges one chunk of archived turns into the rolling
+// summary. Same archivist prompt as incremental compaction (summarize),
+// but failure propagates to the caller rather than silently keeping the
+// previous summary: a rebuild is an explicit user action whose partial
+// results must not masquerade as complete.
+func summarizeChunk(a api, model string, chunk []Message, prev string) (string, error) {
+	const sys = "You are a conversation archivist. Merge the conversation excerpt into the previous summary, if any. Preserve personal facts, decisions, names, commitments, and unresolved questions. Write in third person, at most ~400 words. Output only the summary."
+
+	var b strings.Builder
+	if prev != "" {
+		b.WriteString("Previous summary:\n")
+		b.WriteString(prev)
+		b.WriteString("\n\n")
+	}
+	b.WriteString("Conversation excerpt:\n")
+	for _, m := range chunk {
+		fmt.Fprintf(&b, "%s: %s\n", m.Role, m.Content)
+	}
+	b.WriteString("\nUpdated summary:")
+
+	return complete(a, model, []Message{
+		{Role: "system", Content: sys},
+		{Role: "user", Content: b.String()},
+	})
+}
+
 // transition such as the end of a session at /new.
 func archiveMarker(archivePath, note string) error {
 	if err := os.MkdirAll(filepath.Dir(archivePath), 0o755); err != nil {

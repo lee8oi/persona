@@ -196,7 +196,7 @@ func main() {
 		}
 
 		if strings.HasPrefix(line, "/") {
-			running = !handleCommand(line, &sess, &sessionPath, &model, budget, dataDir)
+			running = !handleCommand(line, &sess, &sessionPath, &model, budget, dataDir, a, in)
 			continue
 		}
 
