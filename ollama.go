@@ -3,12 +3,15 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -20,6 +23,35 @@ type api struct {
 	Endpoint    string
 	NumCtx      int
 	Temperature float64
+	HTTPClient  *http.Client
+}
+
+// Timeout budgets. CPU prefill of a long prompt on qwen3:8b can take a few
+// minutes, and replies stream for as long as the model keeps generating, so:
+//
+//   - dial/header deadlines are short: a healthy local server connects and
+//     sends response headers near-instantly, so a slow header is a wedge.
+//   - the overall deadline on complete() (non-streaming) is generous, since
+//     it must absorb prefill plus generation of the whole response body.
+//   - streaming bodies have no overall deadline: a healthy reply may run
+//     arbitrarily long; only the pre-response phases are bounded.
+const (
+	dialTimeout         = 10 * time.Second
+	responseHeaderLimit = 30 * time.Second
+	completeCallLimit   = 10 * time.Minute
+)
+
+// newHTTPClient builds the shared client with the timeout profile above.
+func newHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 0, // no overall cap: streaming replies may run long
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: dialTimeout}).DialContext,
+			ResponseHeaderTimeout: responseHeaderLimit,
+			MaxIdleConns:          2,
+			MaxIdleConnsPerHost:   2,
+		},
+	}
 }
 
 // chatRequest mirrors Ollama's /api/chat payload.
@@ -69,7 +101,7 @@ func streamChat(a api, model string, msgs []Message) (string, error) {
 		return "", err
 	}
 	spin := startSpinner("[" + model + "] thinking")
-	resp, err := http.Post(a.Endpoint, "application/json", body)
+	resp, err := a.HTTPClient.Post(a.Endpoint, "application/json", body)
 	if err != nil {
 		spin.Stop()
 		return "", err
@@ -114,12 +146,21 @@ func streamChat(a api, model string, msgs []Message) (string, error) {
 }
 
 // complete performs a non-streaming call, used for compaction summarization.
+// The overall deadline absorbs slow CPU prefill and full-body generation;
+// per-call cancellation contexts can tighten it from call sites later.
 func complete(a api, model string, msgs []Message) (string, error) {
 	body, err := buildRequest(model, msgs, false, a)
 	if err != nil {
 		return "", err
 	}
-	resp, err := http.Post(a.Endpoint, "application/json", body)
+	ctx, cancel := context.WithTimeout(context.Background(), completeCallLimit)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.Endpoint, body)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.HTTPClient.Do(req)
 	if err != nil {
 		return "", err
 	}

@@ -115,7 +115,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	a := api{Endpoint: *endpoint, NumCtx: *ctxSize, Temperature: p.Temperature}
+	a := api{Endpoint: *endpoint, NumCtx: *ctxSize, Temperature: p.Temperature, HTTPClient: newHTTPClient()}
 	model := p.Model
 	if *modelFlag != "" {
 		model = *modelFlag
