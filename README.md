@@ -20,7 +20,7 @@ Built for CPU-only local inference workflows: streaming replies with a live thin
 
 ## Requirements
 
-- Go 1.21 or newer
+- Go 1.27 or newer (see go.mod)
 - Ollama running locally on the default port (http://localhost:11434)
 
 ## Build
@@ -128,7 +128,7 @@ The -resume flag accepts an absolute path, a cwd-relative path, or a bare filena
     -resume <file>      resume this session file instead of the latest
     -model <tag>        override the persona's model for this run
     -budget <n>         approximate token budget for live history (default 16000)
-    -ctx <n>            override num_ctx (0 = model default)
+    -ctx <n>            override num_ctx (0 = budget + 2048, so the prompt is not truncated)
     -compact            summarize evicted turns instead of dropping them
 
 ## REPL Commands
@@ -160,11 +160,11 @@ Nothing a user says is destroyed by the program. Every message that leaves the l
 
 Each line is one message as {"time": ..., "role": ..., "content": ...}, where time records when the message was archived. /new writes a session-boundary marker line after archiving the dialogue. Archive writes are fsync'd and always happen before the live session changes (archive-first ordering): a crash mid-sequence can duplicate an archived line but can never lose one, and the trim path aborts the run rather than drop unarchived turns. Session files themselves are saved atomically (temp file + rename), so a crash mid-save cannot truncate them.
 
-Network hangs are bounded too: the server must accept a connection (10s) and send response headers (30s) promptly — a healthy local Ollama is near-instant, so a slow header means a wedged server, and the exchange fails with the turn rolled back rather than hanging the REPL forever. Streaming replies themselves have no overall deadline, since a legitimate reply runs as long as the model keeps generating; non-streaming calls (compaction, /rebuild-summary) carry a generous 10-minute cap that absorbs slow CPU prefill.
+Network hangs are bounded too: the server must accept a connection (10s) and send response headers (10 minutes) promptly — a healthy local Ollama is near-instant, so a slow header means a wedged server, and the exchange fails with the turn rolled back rather than hanging the REPL forever. Streaming replies themselves have no overall deadline, since a legitimate reply runs as long as the model keeps generating; non-streaming calls (compaction, /rebuild-summary) carry a generous 10-minute cap that absorbs slow CPU prefill.
 
 /recall <terms...> searches all of a persona's archives for messages containing every term (case-insensitive substring), ranked by hit count, showing the top 5 with role and source file. Torn lines from an interrupted append and marker lines are skipped; consecutive duplicates from crash-during-archive are collapsed.
 
-/recall -use <terms...> additionally stages the top hits as context for your next message instead of only printing them. The staged excerpts are bounded (roughly 800 tokens total, 400 characters per excerpt), ride along with exactly one outgoing request, and are never written to the session file — the archive remains the verbatim record. If the send fails, the staging survives so your retried message still carries it.
+/recall -use <terms...> additionally stages the top hits as context for your next message instead of only printing them. The staged excerpts are bounded (roughly 3000 tokens total, 2000 characters per excerpt when several hits are staged), ride along with exactly one outgoing request, and are never written to the session file — the archive remains the verbatim record. If the send fails, the staging survives so your retried message still carries it.
 
 ## Thinking Indicator
 
@@ -183,6 +183,23 @@ Session filenames are timestamps (2006-01-02-150405.json), which sort chronologi
 Live history is capped at the token budget (default ~16000 tokens). Trimming happens only after a successful reply, so a failed exchange never discards history. When the cap is exceeded, the oldest user/assistant pairs are evicted. With -compact, evicted pairs are merged into a running summary by the same model, preserving facts, decisions, and unresolved questions at a fraction of the token cost. Without it, evicted turns are simply dropped from the live context — but first they are appended verbatim to the archive (see Archive and Recall), so nothing is lost. Either way, the session records an all-time eviction count so /history can disclose how much is no longer live.
 
 Token counts are estimated at ~4 characters per token, which is deliberately conservative for English prose.
+
+
+## Behaviour changes in 1.2.0
+
+- Session files are written 0600 and new data directories 0700.
+- Opening a session takes an advisory lock (`<session>.lock`). A second process opening the same session exits with a lock error.
+- New session filenames include nanoseconds (`2006-01-02-150405-<nanos>.json`) so two sessions started in the same second do not collide. Older names still resume and sort.
+- The token budget is enforced before each request, and the latest exchange is never evicted. The completed exchange is saved before optional compaction.
+- When `-ctx` is unset, requests set `num_ctx` to the budget plus 2048. An explicit `-ctx` below the budget is raised, with a warning.
+- Ctrl-C during generation cancels that reply and returns to the prompt instead of killing the REPL. A stream that goes silent for 3 minutes is treated as stalled.
+- Non-200 Ollama responses and malformed stream lines are errors.
+- Persona, front-matter, and `/save` names must be a single path component.
+- `.txt` persona files listed by `persona list` can be opened. A `.md` file of the same name wins.
+- `/save` copies record the archive they share, so `/rebuild-summary` still sees earlier archived turns.
+- Archive lines written from 1.2.0 carry a stable `id`. Readers drop repeated ids, including non-adjacent crash duplicates. Older archives without ids keep the previous consecutive-duplicate handling in `/recall`.
+- `/model` saves the session immediately.
+- A failed final save, or an input read error, exits nonzero and does not claim the session was saved.
 
 ## License
 

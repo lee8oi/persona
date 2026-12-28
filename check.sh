@@ -61,6 +61,8 @@ import json, sys
 path = sys.argv[1]
 msgs = markers = bad_lines = dups = empty_roles = 0
 prev = None
+seen_ids = set()
+iddups = 0
 with open(path, encoding="utf-8", errors="replace") as fh:
     for lineno, raw in enumerate(fh, 1):
         line = raw.strip()
@@ -80,6 +82,11 @@ with open(path, encoding="utf-8", errors="replace") as fh:
             if prev == line:
                 dups += 1
             prev = line
+            mid = obj.get("id")
+            if mid:
+                if mid in seen_ids:
+                    iddups += 1
+                seen_ids.add(mid)
             msgs += 1
         else:
             # marker: RFC3339 timestamp, space, note text
@@ -89,10 +96,13 @@ with open(path, encoding="utf-8", errors="replace") as fh:
             else:
                 bad_lines += 1
             prev = None
-print(f"{msgs} {markers} {bad_lines} {dups} {empty_roles}")
+print(f"{msgs} {markers} {bad_lines} {dups} {empty_roles} {iddups}")
 PY
-		) || result="-1 -1 -1 -1 -1"
-		read -r msgs markers bad_lines dups empty_roles <<<"$result"
+		) || {
+			bad "${f#$HOME/}: python3 failed while checking this archive"
+			continue
+		}
+		read -r msgs markers bad_lines dups empty_roles iddups <<<"$result"
 		rel="${f#$HOME/}"
 		if [ "$bad_lines" -gt 0 ]; then
 			bad "$rel: $bad_lines unparseable/corrupt line(s)"
@@ -100,6 +110,7 @@ PY
 			ok "$rel: $msgs messages, $markers marker(s), all lines valid"
 		fi
 		[ "$dups" -gt 0 ] && warn "$rel: $dups consecutive duplicate line(s) (benign crash artifact, but worth knowing)"
+		[ "${iddups:-0}" -gt 0 ] && warn "$rel: $iddups duplicate message id(s) (crash re-append; readers collapse these)"
 		[ "$empty_roles" -gt 0 ] && warn "$rel: $empty_roles message(s) with empty role"
 	done
 done
@@ -128,10 +139,12 @@ if [ -f "$STATE_FILE" ]; then
 fi
 
 TMP_STATE="$(mktemp)"
+declare -A SEEN
 for archive_dir in "$DATA_ROOT"/*/archive; do
 	[ -d "$archive_dir" ] || continue
 	for f in "$archive_dir"/*.jsonl; do
 		[ -e "$f" ] || continue
+		SEEN["$f"]=1
 		count=$(grep -c '^{' "$f" || true)
 		prev="${PREV[$f]:-}"
 		if [ -z "$prev" ]; then
@@ -146,7 +159,18 @@ for archive_dir in "$DATA_ROOT"/*/archive; do
 		printf '%s %s\n' "$f" "$count" >>"$TMP_STATE"
 	done
 done
-mv "$TMP_STATE" "$STATE_FILE"
+for p in "${!PREV[@]}"; do
+	if [ -z "${SEEN[$p]:-}" ]; then
+		bad "${p#$HOME/}: archive deleted since last snapshot (was ${PREV[$p]} message(s))"
+	fi
+done
+
+if [ "$FAIL" -eq 0 ]; then
+	mv "$TMP_STATE" "$STATE_FILE"
+else
+	rm -f "$TMP_STATE"
+	echo "  note: snapshot not updated because a check failed"
+fi
 
 # ---------------------------------------------------------------------------
 # 3. Installed-binary sanity: the system persona should run, report a

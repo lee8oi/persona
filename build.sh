@@ -6,7 +6,12 @@ set -eu
 cd "$(dirname "$0")"
 
 # Fail fast on correctness issues before producing the binary.
-gofmt -l . | grep -q . && { echo "gofmt: files need formatting:"; gofmt -l .; exit 1; }
+unformatted=$(gofmt -l .)
+if [ -n "$unformatted" ]; then
+	echo "gofmt: files need formatting:"
+	echo "$unformatted"
+	exit 1
+fi
 go vet ./...
 go test ./...
 
