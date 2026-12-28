@@ -27,8 +27,8 @@
 // Session files may be resumed by absolute path, cwd-relative path, or bare
 // filename (resolved against the persona's sessions directory).
 //
-// REPL commands: /help /stats /history /recall /summary /rebuild-summary
-// /model /save /new /quit
+// REPL commands: /help /stats /history /read /write /ls /recall /summary
+// /rebuild-summary /model /save /new /quit
 package main
 
 import (
@@ -36,6 +36,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -45,7 +46,7 @@ import (
 // version is the persona binary's version. Bump it when completing a
 // meaningful unit of work (a shipped feature or fix); it is compiled in
 // and shown by 'persona -version'.
-const version = "1.2.0"
+const version = "1.3.0"
 
 // replyCtxReserve is extra num_ctx beyond the prompt budget, left for the
 // model's reply so generation does not run into the context limit.
@@ -203,16 +204,34 @@ func main() {
 	}
 	defer func() { heldSession.Unlock() }()
 
+	rootDir, isDefaultRoot, err := resolveWorkspaceRoot(p.Root, dataRoot, p.Name)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "persona %q: %v\n", personaName, err)
+		os.Exit(1)
+	}
+	tools := toolDefsForGroups(p.Tools)
+
 	if resumed {
-		fmt.Printf("persona %s, resuming %s (%d turns)\n", p.Name, filepath.Base(sessionPath), len(sess.Messages)/2)
+		fmt.Printf("persona %s, resuming %s (%d turns)\n", p.Name, filepath.Base(sessionPath), sess.turnCount())
 	} else {
 		fmt.Printf("persona %s, new session\n", p.Name)
 	}
 	fmt.Printf("model: %s   budget: ~%d tokens   compact: %v   (/help for commands)\n",
 		model, *budget, *compact)
+	if len(p.Tools) > 0 {
+		fmt.Printf("tools: %s   root: %s\n", strings.Join(p.Tools, ", "), rootDir)
+	}
 
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 1024*1024), 8*1024*1024) // allow large pastes
+
+	exec := &ToolExecutor{
+		RootDir:       rootDir,
+		IsDefaultRoot: isDefaultRoot,
+		AllowedTools:  allowedToolSet(p.Tools),
+		In:            in,
+		Out:           os.Stdout,
+	}
 
 	running := true
 	for running {
@@ -227,50 +246,24 @@ func main() {
 		}
 
 		if strings.HasPrefix(line, "/") {
-			running = !handleCommand(line, &sess, &sessionPath, &model, budget, dataDir, a, in)
+			running = !handleCommand(line, &sess, &sessionPath, &model, budget, dataDir, a, in, exec)
 			continue
 		}
 
-		sess.Messages = append(sess.Messages, Message{Role: "user", Content: line})
-
-		// Enforce the budget before sending, so the outgoing prompt fits
-		// and Ollama does not silently drop its start. The pending user
-		// message is the latest exchange and is never evicted.
-		if err := archiveTrim(sess, sessionPath, *budget, *compact, a, model); err != nil {
-			fmt.Fprintf(os.Stderr, "[error] archive append failed: %v\n", err)
-			os.Exit(1)
-		}
-
-		fmt.Printf("\n%s> ", p.Name)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		reply, err := streamChat(ctx, a, model, sess.buildPrompt())
+		err := runTurn(ctx, sess, sessionPath, model, *budget, *compact, a, tools, exec, p.Name, line, os.Stdout)
 		stop()
-		fmt.Println()
 		if err != nil {
+			var fatal fatalPersistError
+			if errorsAsFatal(err, &fatal) {
+				fmt.Fprintf(os.Stderr, "[error] %v\n", fatal.err)
+				if fatal.exitMsg != "" {
+					fmt.Fprintln(os.Stderr, fatal.exitMsg)
+				}
+				os.Exit(1)
+			}
 			fmt.Fprintf(os.Stderr, "[error] %v (turn discarded, retry)\n", err)
-			sess.Messages = sess.Messages[:len(sess.Messages)-1]
-			continue // keep staged injection: the retried send should carry it
-		}
-		sess.Messages = append(sess.Messages, Message{Role: "assistant", Content: reply})
-		sess.Inject = nil // ephemeral: archived excerpts ride one request only
-
-		// Save the completed exchange before compaction, which can take
-		// minutes: a Ctrl-C or crash during summarization must not lose it.
-		if err := sess.Save(sessionPath); err != nil {
-			fmt.Fprintf(os.Stderr, "[error] session save failed: %v\n", err)
-			fmt.Fprintln(os.Stderr, "refusing to continue without persistence; exiting (session may be missing the last exchange)")
-			os.Exit(1)
-		}
-
-		if err := archiveTrim(sess, sessionPath, *budget, *compact, a, model); err != nil {
-			fmt.Fprintf(os.Stderr, "[error] archive append failed: %v\n", err)
-			os.Exit(1)
-		}
-
-		if err := sess.Save(sessionPath); err != nil {
-			fmt.Fprintf(os.Stderr, "[error] session save failed: %v\n", err)
-			fmt.Fprintln(os.Stderr, "refusing to continue without persistence; exiting (session may be missing the last exchange)")
-			os.Exit(1)
+			continue
 		}
 	}
 
@@ -330,7 +323,7 @@ func catchUpSummary(sess *Session, sessionPath string, a api, model string) {
 	pending := lines[len(lines)-n:]
 	msgs := make([]Message, 0, len(pending))
 	for _, al := range pending {
-		msgs = append(msgs, Message{Role: al.Role, Content: al.Content})
+		msgs = append(msgs, al.toMessage())
 	}
 	next, err := summarizeMessages(a, model, msgs, sess.Summary)
 	if err != nil {
@@ -339,4 +332,138 @@ func catchUpSummary(sess *Session, sessionPath string, a api, model string) {
 	}
 	sess.Summary = next
 	sess.SummaryPending = 0
+}
+
+type fatalPersistError struct {
+	err     error
+	exitMsg string
+}
+
+func (e fatalPersistError) Error() string { return e.err.Error() }
+
+func errorsAsFatal(err error, dst *fatalPersistError) bool {
+	if fe, ok := err.(fatalPersistError); ok {
+		*dst = fe
+		return true
+	}
+	return false
+}
+
+// runTurn executes one complete user turn, including any native Ollama tool
+// calling rounds, trimming, and crash-safe persistence. On model/network
+// failure or Ctrl-C cancellation, the incomplete turn (from the user message
+// onward) is rolled back cleanly while keeping any staged /recall injection.
+func runTurn(
+	ctx context.Context,
+	sess *Session,
+	sessionPath string,
+	model string,
+	budget int,
+	compact bool,
+	a api,
+	tools []ToolDef,
+	exec *ToolExecutor,
+	personaName string,
+	userText string,
+	out io.Writer,
+) error {
+	if out == nil {
+		out = os.Stdout
+	}
+	sess.Messages = append(sess.Messages, Message{Role: "user", Content: userText})
+
+	// Enforce the budget before sending, so the outgoing prompt fits and
+	// Ollama does not silently drop its start. The pending user message is
+	// the latest exchange and is never evicted.
+	if err := archiveTrim(sess, sessionPath, budget, compact, a, model); err != nil {
+		return fatalPersistError{err: fmt.Errorf("archive append failed: %w", err)}
+	}
+
+	rollback := func() {
+		idx := latestExchangeStart(sess.Messages)
+		if idx < len(sess.Messages) {
+			sess.Messages = sess.Messages[:idx]
+		}
+	}
+
+	for round := 0; ; round++ {
+		if round > 0 {
+			// Trim older exchanges if tool outputs grew the prompt beyond budget.
+			if err := archiveTrim(sess, sessionPath, budget, compact, a, model); err != nil {
+				return fatalPersistError{err: fmt.Errorf("archive append failed: %w", err)}
+			}
+		}
+
+		fmt.Fprintf(out, "\n%s> ", personaName)
+		msg, err := streamChatWithTools(ctx, a, model, sess.buildPrompt(), tools, out)
+		fmt.Fprintln(out)
+		if err != nil {
+			rollback()
+			return err
+		}
+
+		if len(msg.ToolCalls) == 0 {
+			sess.Messages = append(sess.Messages, Message{Role: "assistant", Content: msg.Content})
+			break
+		}
+
+		if round >= maxToolRounds {
+			fmt.Fprintf(out, "[warn] tool call limit (%d rounds) exceeded; stopping turn\n", maxToolRounds)
+			sess.Messages = append(sess.Messages, Message{
+				Role:    "assistant",
+				Content: fmt.Sprintf("(stopped: reached maximum of %d tool rounds)", maxToolRounds),
+			})
+			break
+		}
+
+		// Record the assistant message containing tool_calls, then execute
+		// each call and append its role:"tool" result message.
+		sess.Messages = append(sess.Messages, Message{
+			Role:      "assistant",
+			Content:   msg.Content,
+			ToolCalls: msg.ToolCalls,
+		})
+
+		for _, call := range msg.ToolCalls {
+			if ctx.Err() != nil {
+				rollback()
+				return fmt.Errorf("generation cancelled")
+			}
+			fmt.Fprintf(out, "[tool] %s\n", toolStatusLine(call))
+			var result string
+			if exec == nil {
+				result = fmt.Sprintf("error: tool %q is not enabled", call.Function.Name)
+			} else {
+				result = exec.Execute(call)
+			}
+			sess.Messages = append(sess.Messages, Message{
+				Role:     "tool",
+				ToolName: call.Function.Name,
+				Content:  result,
+			})
+		}
+	}
+
+	sess.Inject = nil // ephemeral: archived excerpts ride one request only
+
+	// Save the completed exchange before compaction, which can take minutes:
+	// a Ctrl-C or crash during summarization must not lose it.
+	if err := sess.Save(sessionPath); err != nil {
+		return fatalPersistError{
+			err:     fmt.Errorf("session save failed: %w", err),
+			exitMsg: "refusing to continue without persistence; exiting (session may be missing the last exchange)",
+		}
+	}
+
+	if err := archiveTrim(sess, sessionPath, budget, compact, a, model); err != nil {
+		return fatalPersistError{err: fmt.Errorf("archive append failed: %w", err)}
+	}
+
+	if err := sess.Save(sessionPath); err != nil {
+		return fatalPersistError{
+			err:     fmt.Errorf("session save failed: %w", err),
+			exitMsg: "refusing to continue without persistence; exiting (session may be missing the last exchange)",
+		}
+	}
+	return nil
 }

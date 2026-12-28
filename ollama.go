@@ -69,6 +69,7 @@ type chatRequest struct {
 	Messages []Message `json:"messages"`
 	Stream   bool      `json:"stream"`
 	Options  reqOpts   `json:"options,omitempty"`
+	Tools    []ToolDef `json:"tools,omitempty"`
 }
 
 // reqOpts carries optional inference overrides; zero values are omitted from
@@ -87,11 +88,17 @@ type chatChunk struct {
 
 // buildRequest marshals the payload shared by streaming and complete calls.
 func buildRequest(model string, msgs []Message, stream bool, a api) (io.Reader, error) {
+	return buildRequestWithTools(model, msgs, stream, a, nil)
+}
+
+// buildRequestWithTools marshals a /api/chat payload with optional tool schemas.
+func buildRequestWithTools(model string, msgs []Message, stream bool, a api, tools []ToolDef) (io.Reader, error) {
 	req := chatRequest{
 		Model:    model,
 		Messages: msgs,
 		Stream:   stream,
 		Options:  reqOpts{NumCtx: a.NumCtx, Temperature: a.Temperature},
+		Tools:    tools,
 	}
 	data, err := json.Marshal(req)
 	if err != nil {
@@ -113,28 +120,39 @@ const streamIdleTimeout = 3 * time.Minute
 // malformed stream line is an error, so a partial reply is not saved as
 // complete.
 func streamChat(ctx context.Context, a api, model string, msgs []Message) (string, error) {
-	body, err := buildRequest(model, msgs, true, a)
+	msg, err := streamChatWithTools(ctx, a, model, msgs, nil, os.Stdout)
+	return msg.Content, err
+}
+
+// streamChatWithTools streams a /api/chat response with optional tool schemas,
+// writing visible text tokens to out and collecting any tool_calls emitted
+// across chunks (both streaming NDJSON and single-chunk responses).
+func streamChatWithTools(ctx context.Context, a api, model string, msgs []Message, tools []ToolDef, out io.Writer) (Message, error) {
+	if out == nil {
+		out = os.Stdout
+	}
+	body, err := buildRequestWithTools(model, msgs, true, a, tools)
 	if err != nil {
-		return "", err
+		return Message{}, err
 	}
 	spin := startSpinner("[" + model + "] thinking")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.Endpoint, body)
 	if err != nil {
 		spin.Stop()
-		return "", err
+		return Message{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := a.HTTPClient.Do(req)
 	if err != nil {
 		spin.Stop()
-		return "", err
+		return Message{}, err
 	}
 	defer resp.Body.Close()
 	defer spin.Stop()
 
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("ollama: HTTP %s: %s", resp.Status, strings.TrimSpace(string(msg)))
+		return Message{}, fmt.Errorf("ollama: HTTP %s: %s", resp.Status, strings.TrimSpace(string(msg)))
 	}
 
 	idle := time.AfterFunc(streamIdleTimeout, func() { resp.Body.Close() })
@@ -144,6 +162,7 @@ func streamChat(ctx context.Context, a api, model string, msgs []Message) (strin
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
 	var full strings.Builder
+	var toolCalls []ToolCall
 	done := false
 	for sc.Scan() {
 		idle.Reset(streamIdleTimeout)
@@ -153,38 +172,44 @@ func streamChat(ctx context.Context, a api, model string, msgs []Message) (strin
 		}
 		var c chatChunk
 		if err := json.Unmarshal(line, &c); err != nil {
-			return full.String(), fmt.Errorf("ollama: malformed stream line: %w", err)
+			return Message{Role: "assistant", Content: full.String(), ToolCalls: toolCalls}, fmt.Errorf("ollama: malformed stream line: %w", err)
 		}
 		if c.Error != "" {
-			return full.String(), fmt.Errorf("ollama: %s", c.Error)
+			return Message{Role: "assistant", Content: full.String(), ToolCalls: toolCalls}, fmt.Errorf("ollama: %s", c.Error)
+		}
+		if c.Message.Content != "" || len(c.Message.ToolCalls) > 0 {
+			spin.Stop() // first visible token or tool call: clear indicator
 		}
 		if c.Message.Content != "" {
-			spin.Stop() // first visible token: clear indicator before printing
+			fmt.Fprint(out, c.Message.Content)
+			full.WriteString(c.Message.Content)
 		}
-		fmt.Print(c.Message.Content)
-		full.WriteString(c.Message.Content)
+		if len(c.Message.ToolCalls) > 0 {
+			toolCalls = append(toolCalls, c.Message.ToolCalls...)
+		}
 		if c.Done {
 			done = true
 			break
 		}
 	}
+	msg := Message{Role: "assistant", Content: full.String(), ToolCalls: toolCalls}
 	if err := sc.Err(); err != nil {
 		if ctx.Err() != nil {
-			return full.String(), fmt.Errorf("generation cancelled")
+			return msg, fmt.Errorf("generation cancelled")
 		}
-		return full.String(), err
+		return msg, err
 	}
 	if ctx.Err() != nil {
-		return full.String(), fmt.Errorf("generation cancelled")
+		return msg, fmt.Errorf("generation cancelled")
 	}
 	// Clean EOF without a done chunk means the stream was cut mid-reply —
 	// typically the server died. Treat as failure so the caller rolls the
 	// user turn back instead of committing a truncated (possibly empty)
 	// assistant message to the session.
 	if !done {
-		return full.String(), fmt.Errorf("ollama: stream ended without completion")
+		return msg, fmt.Errorf("ollama: stream ended without completion")
 	}
-	return full.String(), nil
+	return msg, nil
 }
 
 // complete performs a non-streaming call, used for compaction summarization.

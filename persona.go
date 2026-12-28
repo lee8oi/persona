@@ -23,7 +23,9 @@ type Persona struct {
 	Name        string
 	Model       string
 	System      string
-	Temperature float64 // 0 = unset, use server default (limits exact-0 tuning)
+	Temperature float64  // 0 = unset, use server default (limits exact-0 tuning)
+	Tools       []string // opted-in tool groups: "read", "write"
+	Root        string   // sandbox root directory (~ expanded on resolve)
 }
 
 // loadPersona parses a persona file: optional front matter delimited by
@@ -83,6 +85,24 @@ func loadPersona(path string) (*Persona, error) {
 				return nil, fmt.Errorf("bad temperature %q: must be a finite number", val)
 			}
 			p.Temperature = t
+		case "tools":
+			seen := map[string]bool{}
+			for _, part := range strings.Split(val, ",") {
+				t := strings.ToLower(strings.TrimSpace(part))
+				if t == "" {
+					continue
+				}
+				if t != "read" && t != "write" {
+					fmt.Fprintf(os.Stderr, "warning: %s: unknown tool %q (supported: read, write)\n", path, t)
+					continue
+				}
+				if !seen[t] {
+					seen[t] = true
+					p.Tools = append(p.Tools, t)
+				}
+			}
+		case "root":
+			p.Root = val
 		default:
 			fmt.Fprintf(os.Stderr, "warning: %s: unknown front-matter key %q\n", path, key)
 		}

@@ -18,7 +18,7 @@ import (
 // session pointer, and *string for model so that /model can update it.
 // The REPL's buffered stdin scanner is passed in so interactive prompts
 // (like /rebuild-summary's confirm) consume piped input correctly.
-func handleCommand(line string, sessPtr **Session, path *string, model *string, budget *int, dir string, a api, in *bufio.Scanner) bool {
+func handleCommand(line string, sessPtr **Session, path *string, model *string, budget *int, dir string, a api, in *bufio.Scanner, exec *ToolExecutor) bool {
 	cmd, arg, _ := strings.Cut(strings.TrimPrefix(line, "/"), " ")
 	sess := *sessPtr
 
@@ -27,6 +27,9 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 	case "help":
 		fmt.Println(`/stats               session statistics
 /history [N]         show live messages (last N; default all)
+/read <path>        load a workspace file into the conversation
+/write <path>       save the last assistant reply to a workspace file
+/ls [dir]           list files in the persona's workspace
 /recall <terms...>  search archived turns (all terms must match)
 /recall -use ...     stage top hits as context for your next message
 /summary            show current compaction summary
@@ -41,8 +44,75 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 
 	case "stats":
 		fmt.Printf("persona: %s   model: %s\nturns: %d   live tokens: ~%d / budget %d\nsummary tokens: ~%d\nfile: %s\n",
-			sess.Persona, *model, len(sess.Messages)/2, promptEstimate(sess.buildPrompt()),
+			sess.Persona, *model, sess.turnCount(), promptEstimate(sess.buildPrompt()),
 			*budget, estimateTokens(sess.Summary), *path)
+		if exec != nil {
+			fmt.Printf("root: %s\n", exec.RootDir)
+		}
+
+	case "ls":
+		if exec == nil {
+			fmt.Println("(workspace not configured)")
+			break
+		}
+		listing, err := exec.ListDir(strings.TrimSpace(arg))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[error] %v\n", err)
+			break
+		}
+		fmt.Println(listing)
+
+	case "read":
+		if exec == nil {
+			fmt.Println("(workspace not configured)")
+			break
+		}
+		target := strings.TrimSpace(arg)
+		if target == "" {
+			fmt.Println("usage: /read <path>")
+			break
+		}
+		cleanTarget, cerr := cleanRelPath(target, false)
+		if cerr != nil {
+			fmt.Fprintf(os.Stderr, "[error] %v\n", cerr)
+			break
+		}
+		text, nbytes, err := exec.ReadFile(cleanTarget, 0, 0)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[error] %v\n", err)
+			break
+		}
+		msg := Message{
+			Role:    "user",
+			Content: fmt.Sprintf("[file: %s]\n%s", cleanTarget, text),
+		}
+		sess.Messages = append(sess.Messages, msg)
+		if err := sess.Save(*path); err != nil {
+			fmt.Fprintf(os.Stderr, "[warn] session save failed after /read: %v\n", err)
+		}
+		fmt.Printf("[loaded %s: %d bytes (~%d tokens) into conversation]\n", cleanTarget, nbytes, messageTokens(msg))
+
+	case "write":
+		if exec == nil {
+			fmt.Println("(workspace not configured)")
+			break
+		}
+		target := strings.TrimSpace(arg)
+		if target == "" {
+			fmt.Println("usage: /write <path>")
+			break
+		}
+		reply, ok := sess.lastAssistantContent()
+		if !ok {
+			fmt.Println("(no assistant reply to write)")
+			break
+		}
+		res, err := exec.WriteFile(target, reply, false)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[error] %v\n", err)
+			break
+		}
+		fmt.Printf("[%s]\n", res)
 
 	case "recall":
 		recallCommand(filepath.Join(filepath.Dir(dir), "archive"), arg, &sess.Inject)
@@ -69,7 +139,7 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 		}
 		msgs := make([]Message, 0, len(lines))
 		for _, al := range lines {
-			msgs = append(msgs, Message{Role: al.Role, Content: al.Content})
+			msgs = append(msgs, al.toMessage())
 		}
 		nChunks := len(packChunks(msgs))
 		fmt.Printf("rebuild summary from %d archived turn(s)? this makes %d model call(s) and may take a while [y/N]: ",
@@ -176,11 +246,31 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 		start := len(sess.Messages) - limit
 		for i := start; i < len(sess.Messages); i++ {
 			m := sess.Messages[i]
-			prefix := "you"
-			if m.Role == "assistant" {
-				prefix = sess.Persona
+			switch m.Role {
+			case "assistant":
+				body := m.Content
+				if len(m.ToolCalls) > 0 {
+					var calls []string
+					for _, tc := range m.ToolCalls {
+						calls = append(calls, fmt.Sprintf("%s(%s)", tc.Function.Name, strings.TrimSpace(string(tc.Function.Arguments))))
+					}
+					note := "[tool_calls: " + strings.Join(calls, ", ") + "]"
+					if strings.TrimSpace(body) == "" {
+						body = note
+					} else {
+						body += "\n" + note
+					}
+				}
+				fmt.Printf("--- %s ---\n%s\n", sess.Persona, body)
+			case "tool":
+				label := "tool"
+				if m.ToolName != "" {
+					label = "tool: " + m.ToolName
+				}
+				fmt.Printf("--- %s ---\n%s\n", label, m.Content)
+			default:
+				fmt.Printf("--- you ---\n%s\n", m.Content)
 			}
-			fmt.Printf("--- %s ---\n%s\n", prefix, m.Content)
 		}
 		if start > 0 {
 			fmt.Printf("(%d earlier live turns not shown; use /history <larger-N>)\n", start/2)

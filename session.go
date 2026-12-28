@@ -16,9 +16,37 @@ import (
 // ---------------------------------------------------------------------------
 
 // Message is a single chat turn in Ollama's /api/chat format.
+// ToolCalls is populated on assistant messages that invoke tools; ToolName
+// is populated on role:"tool" messages carrying tool results. Both use
+// omitempty so existing session and archive files remain fully compatible.
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role      string     `json:"role"`
+	Content   string     `json:"content"`
+	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+	ToolName  string     `json:"tool_name,omitempty"`
+}
+
+// turnCount counts user turns in the live session (accurate even when
+// exchanges include intermediate tool calls and tool result messages).
+func (s *Session) turnCount() int {
+	n := 0
+	for _, m := range s.Messages {
+		if m.Role == "user" {
+			n++
+		}
+	}
+	return n
+}
+
+// lastAssistantContent returns the content of the most recent assistant
+// message with non-empty text (skipping tool-call-only assistant messages).
+func (s *Session) lastAssistantContent() (string, bool) {
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		if s.Messages[i].Role == "assistant" && strings.TrimSpace(s.Messages[i].Content) != "" {
+			return s.Messages[i].Content, true
+		}
+	}
+	return "", false
 }
 
 // Session is the on-disk unit of persistence per persona: everything needed
@@ -199,10 +227,12 @@ func appendArchive(archivePath string, msgs []Message, firstOrdinal int) error {
 	var b strings.Builder
 	for i := range msgs {
 		line := archiveLine{
-			ID:      archiveID(firstOrdinal + i),
-			Time:    now,
-			Role:    msgs[i].Role,
-			Content: msgs[i].Content,
+			ID:        archiveID(firstOrdinal + i),
+			Time:      now,
+			Role:      msgs[i].Role,
+			Content:   msgs[i].Content,
+			ToolCalls: msgs[i].ToolCalls,
+			ToolName:  msgs[i].ToolName,
 		}
 		data, err := json.Marshal(line)
 		if err != nil {
@@ -221,10 +251,56 @@ func archiveID(ordinal int) string {
 // archiveLine is one verbatim archived message. Time records when the
 // message was archived (per-message original times were never tracked).
 type archiveLine struct {
-	ID      string `json:"id,omitempty"` // stable "m:<ordinal>"; absent in archives written before v1.2.0
-	Time    string `json:"time"`
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	ID        string     `json:"id,omitempty"` // stable "m:<ordinal>"; absent in archives written before v1.2.0
+	Time      string     `json:"time"`
+	Role      string     `json:"role"`
+	Content   string     `json:"content"`
+	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+	ToolName  string     `json:"tool_name,omitempty"`
+}
+
+func (al archiveLine) toMessage() Message {
+	return Message{
+		Role:      al.Role,
+		Content:   al.Content,
+		ToolCalls: al.ToolCalls,
+		ToolName:  al.ToolName,
+	}
+}
+
+// formatMessageForSummary renders a message for the archivist summarizer.
+// Tool calls and tool results are condensed into compact one-line notes so
+// large file reads do not flood summarization chunks.
+func formatMessageForSummary(m Message) string {
+	switch m.Role {
+	case "tool":
+		snippet := strings.Join(strings.Fields(m.Content), " ")
+		if len(snippet) > 160 {
+			snippet = snippet[:160] + "..."
+		}
+		name := m.ToolName
+		if name == "" {
+			name = "tool"
+		}
+		return fmt.Sprintf("tool (%s): [%d bytes: %s]", name, len(m.Content), snippet)
+	case "assistant":
+		if len(m.ToolCalls) > 0 {
+			parts := make([]string, 0, len(m.ToolCalls))
+			for _, tc := range m.ToolCalls {
+				args := strings.Join(strings.Fields(string(tc.Function.Arguments)), " ")
+				if len(args) > 80 {
+					args = args[:80] + "..."
+				}
+				parts = append(parts, fmt.Sprintf("%s(%s)", tc.Function.Name, args))
+			}
+			callNote := "[called " + strings.Join(parts, ", ") + "]"
+			if strings.TrimSpace(m.Content) == "" {
+				return "assistant: " + callNote
+			}
+			return fmt.Sprintf("assistant: %s %s", m.Content, callNote)
+		}
+	}
+	return fmt.Sprintf("%s: %s", m.Role, m.Content)
 }
 
 // ---------------------------------------------------------------------------
@@ -250,7 +326,7 @@ func packChunks(msgs []Message) [][]Message {
 	var cur []Message
 	curTokens := 0
 	for _, m := range msgs {
-		cost := estimateTokens(m.Content) + 4
+		cost := estimateTokens(formatMessageForSummary(m)) + 4
 		if curTokens+cost > rebuildChunkBudget && len(cur) > 0 {
 			chunks = append(chunks, cur)
 			cur = nil
@@ -278,7 +354,7 @@ func rebuildSummary(a api, model, archivePath string) (string, error) {
 	}
 	msgs := make([]Message, 0, len(lines))
 	for _, al := range lines {
-		msgs = append(msgs, Message{Role: al.Role, Content: al.Content})
+		msgs = append(msgs, al.toMessage())
 	}
 	chunks := packChunks(msgs)
 
@@ -310,7 +386,7 @@ func summarizeChunk(a api, model string, chunk []Message, prev string) (string, 
 	}
 	b.WriteString("Conversation excerpt:\n")
 	for _, m := range chunk {
-		fmt.Fprintf(&b, "%s: %s\n", m.Role, m.Content)
+		fmt.Fprintf(&b, "%s\n", formatMessageForSummary(m))
 	}
 	b.WriteString("\nUpdated summary:")
 
