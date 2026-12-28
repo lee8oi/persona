@@ -33,18 +33,23 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 // version is the persona binary's version. Bump it when completing a
 // meaningful unit of work (a shipped feature or fix); it is compiled in
 // and shown by 'persona -version'.
-const version = "1.1.0"
+const version = "1.2.0"
+
+// replyCtxReserve is extra num_ctx beyond the prompt budget, left for the
+// model's reply so generation does not run into the context limit.
+const replyCtxReserve = 2048
 
 func main() {
 	home, _ := os.UserHomeDir()
@@ -109,14 +114,33 @@ func main() {
 	compact := fs.Bool("compact", false, "summarize evicted turns instead of dropping them")
 	fs.Parse(args[1:])
 
-	p, err := loadPersona(filepath.Join(personasDir, personaName+".md"))
+	if err := validName(personaName); err != nil {
+		fmt.Fprintf(os.Stderr, "persona %q: %v\n", personaName, err)
+		os.Exit(1)
+	}
+	p, err := loadPersona(personaFile(personasDir, personaName))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "persona %q: %v\n", personaName, err)
 		fmt.Fprintf(os.Stderr, "(create it with: persona init %s)\n", personaName)
 		os.Exit(1)
 	}
 
-	a := api{Endpoint: *endpoint, NumCtx: *ctxSize, Temperature: p.Temperature, HTTPClient: newHTTPClient()}
+	if err := validName(p.Name); err != nil {
+		fmt.Fprintf(os.Stderr, "persona %q: front-matter name: %v\n", personaName, err)
+		os.Exit(1)
+	}
+
+	// num_ctx must cover the prompt budget. Otherwise Ollama silently
+	// drops the start of an oversized prompt, system prompt included.
+	// When -ctx is unset, ask for the budget plus room for the reply.
+	numCtx := *ctxSize
+	if numCtx <= 0 {
+		numCtx = *budget + replyCtxReserve
+	} else if numCtx < *budget {
+		fmt.Fprintf(os.Stderr, "[warn] -ctx %d is below -budget %d; raising num_ctx to %d so the prompt is not truncated\n", numCtx, *budget, *budget+replyCtxReserve)
+		numCtx = *budget + replyCtxReserve
+	}
+	a := api{Endpoint: *endpoint, NumCtx: numCtx, Temperature: p.Temperature, HTTPClient: newHTTPClient()}
 	model := p.Model
 	if *modelFlag != "" {
 		model = *modelFlag
@@ -149,7 +173,7 @@ func main() {
 	}
 	if sess == nil {
 		sess = &Session{Persona: p.Name, Model: model, System: p.System}
-		sessionPath = filepath.Join(dataDir, time.Now().Format("2006-01-02-150405")+".json")
+		sessionPath = newSessionPath(dataDir)
 	}
 	if *modelFlag == "" && sess.Model != "" {
 		model = sess.Model // honor the session's recorded model unless overridden
@@ -172,6 +196,12 @@ func main() {
 			sess.Persona = p.Name
 		}
 	}
+
+	if err := adoptSessionLock(sessionPath); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+	defer func() { heldSession.Unlock() }()
 
 	if resumed {
 		fmt.Printf("persona %s, resuming %s (%d turns)\n", p.Name, filepath.Base(sessionPath), len(sess.Messages)/2)
@@ -203,8 +233,18 @@ func main() {
 
 		sess.Messages = append(sess.Messages, Message{Role: "user", Content: line})
 
+		// Enforce the budget before sending, so the outgoing prompt fits
+		// and Ollama does not silently drop its start. The pending user
+		// message is the latest exchange and is never evicted.
+		if err := archiveTrim(sess, sessionPath, *budget, *compact, a, model); err != nil {
+			fmt.Fprintf(os.Stderr, "[error] archive append failed: %v\n", err)
+			os.Exit(1)
+		}
+
 		fmt.Printf("\n%s> ", p.Name)
-		reply, err := streamChat(a, model, sess.buildPrompt())
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		reply, err := streamChat(ctx, a, model, sess.buildPrompt())
+		stop()
 		fmt.Println()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[error] %v (turn discarded, retry)\n", err)
@@ -214,25 +254,17 @@ func main() {
 		sess.Messages = append(sess.Messages, Message{Role: "assistant", Content: reply})
 		sess.Inject = nil // ephemeral: archived excerpts ride one request only
 
-		// Trim (and optionally compact) only after a successful reply, so
-		// a failed exchange never evicts history or summarizes into a
-		// dead server. The outgoing request may exceed budget by one
-		// exchange; corrected on the following turn.
-		evicted := sess.trim(*budget)
-		if len(evicted) > 0 {
-			// Losslessness invariant: archive before the messages leave
-			// the live session. Archive-first ordering means a crash here
-			// can duplicate lines, never lose them.
-			archivePath := archivePathFor(sessionPath)
-			if err := appendArchive(archivePath, evicted); err != nil {
-				fmt.Fprintf(os.Stderr, "[error] archive append failed: %v\n", err)
-				os.Exit(1) // refuse to drop unarchived turns
-			}
-			sess.Archived = true
-			if *compact {
-				sess.Summary = summarize(a, model, evicted, sess.Summary)
-			}
-			fmt.Printf("[context trimmed: %d turns evicted and archived]\n", len(evicted))
+		// Save the completed exchange before compaction, which can take
+		// minutes: a Ctrl-C or crash during summarization must not lose it.
+		if err := sess.Save(sessionPath); err != nil {
+			fmt.Fprintf(os.Stderr, "[error] session save failed: %v\n", err)
+			fmt.Fprintln(os.Stderr, "refusing to continue without persistence; exiting (session may be missing the last exchange)")
+			os.Exit(1)
+		}
+
+		if err := archiveTrim(sess, sessionPath, *budget, *compact, a, model); err != nil {
+			fmt.Fprintf(os.Stderr, "[error] archive append failed: %v\n", err)
+			os.Exit(1)
 		}
 
 		if err := sess.Save(sessionPath); err != nil {
@@ -242,8 +274,69 @@ func main() {
 		}
 	}
 
+	readErr := in.Err()
+	if readErr != nil {
+		fmt.Fprintf(os.Stderr, "\n[error] input: %v\n", readErr)
+	}
+
 	if err := sess.Save(sessionPath); err != nil {
-		fmt.Fprintf(os.Stderr, "[error] final save failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "\n[error] final save failed: %v\n", err)
+		os.Exit(1)
 	}
 	fmt.Printf("\nsession saved: %s\n", sessionPath)
+	if readErr != nil {
+		os.Exit(1)
+	}
+}
+
+// archiveTrim evicts oldest exchanges until the prompt fits budget, archives
+// them, and optionally folds them into the summary. Archive-first: the
+// messages are on disk before the trimmed session is saved.
+func archiveTrim(sess *Session, sessionPath string, budget int, compact bool, a api, model string) error {
+	evicted := sess.trim(budget)
+	if len(evicted) == 0 {
+		if compact && sess.SummaryPending > 0 {
+			catchUpSummary(sess, sessionPath, a, model)
+		}
+		return nil
+	}
+	archivePath := archivePathForSession(sess, sessionPath)
+	if err := appendArchive(archivePath, evicted, sess.Evicted-len(evicted)); err != nil {
+		return err
+	}
+	sess.Archived = true
+	if compact {
+		sess.SummaryPending += len(evicted)
+		catchUpSummary(sess, sessionPath, a, model)
+	}
+	fmt.Printf("[context trimmed: %d turns evicted and archived]\n", len(evicted))
+	return nil
+}
+
+// catchUpSummary summarizes every archived message not yet folded into the
+// summary, in chunks, so turns missed by a failed compaction are included
+// the next time compaction runs. On failure the previous summary and the
+// pending count are kept.
+func catchUpSummary(sess *Session, sessionPath string, a api, model string) {
+	lines := readArchiveLines(archivePathForSession(sess, sessionPath))
+	n := sess.SummaryPending
+	if n > len(lines) {
+		n = len(lines)
+	}
+	if n == 0 {
+		sess.SummaryPending = 0
+		return
+	}
+	pending := lines[len(lines)-n:]
+	msgs := make([]Message, 0, len(pending))
+	for _, al := range pending {
+		msgs = append(msgs, Message{Role: al.Role, Content: al.Content})
+	}
+	next, err := summarizeMessages(a, model, msgs, sess.Summary)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "\n[warn] compaction failed: %v (keeping previous summary)\n", err)
+		return
+	}
+	sess.Summary = next
+	sess.SummaryPending = 0
 }

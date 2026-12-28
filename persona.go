@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,17 +33,24 @@ func loadPersona(path string) (*Persona, error) {
 	if err != nil {
 		return nil, err
 	}
-	content := string(data)
+	content := strings.TrimPrefix(string(data), "\ufeff")
 
 	header, system := "", strings.TrimSpace(content)
 	if strings.HasPrefix(content, "---\n") || strings.HasPrefix(content, "---\r\n") {
 		rest := strings.TrimPrefix(strings.TrimPrefix(content, "---\r\n"), "---\n")
-		idx := strings.Index(rest, "\n---")
-		if idx == -1 {
+		lines := strings.Split(rest, "\n")
+		closeAt := -1
+		for i, ln := range lines {
+			if strings.TrimSuffix(ln, "\r") == "---" {
+				closeAt = i
+				break
+			}
+		}
+		if closeAt == -1 {
 			return nil, fmt.Errorf("unterminated front matter (missing closing ---)")
 		}
-		header = rest[:idx]
-		system = strings.TrimSpace(rest[idx+len("\n---"):])
+		header = strings.Join(lines[:closeAt], "\n")
+		system = strings.TrimSpace(strings.Join(lines[closeAt+1:], "\n"))
 	}
 
 	p := &Persona{}
@@ -54,11 +62,15 @@ func loadPersona(path string) (*Persona, error) {
 		}
 		key, val, ok := strings.Cut(line, ":")
 		if !ok {
+			fmt.Fprintf(os.Stderr, "warning: %s: ignoring front-matter line %q\n", path, line)
 			continue
 		}
 		key, val = strings.TrimSpace(key), strings.TrimSpace(val)
 		switch key {
 		case "name":
+			if err := validName(val); err != nil {
+				return nil, fmt.Errorf("bad name %q: %w", val, err)
+			}
 			p.Name = val
 		case "model":
 			p.Model = val
@@ -67,7 +79,12 @@ func loadPersona(path string) (*Persona, error) {
 			if perr != nil {
 				return nil, fmt.Errorf("bad temperature %q: %w", val, perr)
 			}
+			if math.IsNaN(t) || math.IsInf(t, 0) {
+				return nil, fmt.Errorf("bad temperature %q: must be a finite number", val)
+			}
 			p.Temperature = t
+		default:
+			fmt.Fprintf(os.Stderr, "warning: %s: unknown front-matter key %q\n", path, key)
 		}
 	}
 	if p.Name == "" {
@@ -79,6 +96,21 @@ func loadPersona(path string) (*Persona, error) {
 	}
 	p.System = system
 	return p, nil
+}
+
+// personaFile returns the persona definition path for name. The .md file
+// wins; a .txt file is used when no .md exists, so personas that list
+// shows can also be opened.
+func personaFile(personasDir, name string) string {
+	md := filepath.Join(personasDir, name+".md")
+	if _, err := os.Stat(md); err == nil {
+		return md
+	}
+	txt := filepath.Join(personasDir, name+".txt")
+	if _, err := os.Stat(txt); err == nil {
+		return txt
+	}
+	return md
 }
 
 // ---------------------------------------------------------------------------
@@ -125,18 +157,22 @@ func listCommand(personasDir, dataRoot string) {
 
 // initCommand writes a starter persona file.
 func initCommand(name, personasDir string) {
+	if err := validName(name); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid persona name: %v\n", err)
+		os.Exit(1)
+	}
 	path := filepath.Join(personasDir, name+".md")
 	if _, err := os.Stat(path); err == nil {
 		fmt.Fprintf(os.Stderr, "already exists: %s\n", path)
 		os.Exit(1)
 	}
-	if err := os.MkdirAll(personasDir, 0o755); err != nil {
+	if err := os.MkdirAll(personasDir, 0o700); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
 	tmpl := "---\nname: " + name + "\nmodel: qwen3:8b\ntemperature: 0.8\n---\n\n" +
 		"You are ... Describe this persona's identity, voice, knowledge, and rules here.\n"
-	if err := os.WriteFile(path, []byte(tmpl), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(tmpl), 0o600); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -150,12 +186,16 @@ func initCommand(name, personasDir string) {
 // $EDITOR. Completes the original spec where init only laid down a
 // template.
 func createCommand(name, personasDir, modelFlag, tempFlag string, edit bool) {
+	if err := validName(name); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid persona name: %v\n", err)
+		os.Exit(1)
+	}
 	path := filepath.Join(personasDir, name+".md")
 	if _, err := os.Stat(path); err == nil {
 		fmt.Fprintf(os.Stderr, "already exists: %s\n", path)
 		os.Exit(1)
 	}
-	if err := os.MkdirAll(personasDir, 0o755); err != nil {
+	if err := os.MkdirAll(personasDir, 0o700); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -196,7 +236,7 @@ func createCommand(name, personasDir, modelFlag, tempFlag string, edit bool) {
 	b.WriteString(system)
 	b.WriteString("\n")
 
-	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -221,7 +261,13 @@ func createCommand(name, personasDir, modelFlag, tempFlag string, edit bool) {
 // With no argument, iterates every persona.
 func sessionsCommand(personasDir, dataRoot, name string) {
 	if name != "" {
-		p, err := loadPersona(filepath.Join(personasDir, name+".md"))
+		if err := validName(name); err != nil {
+			fmt.Fprintf(os.Stderr, "invalid persona name: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if name != "" {
+		p, err := loadPersona(personaFile(personasDir, name))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "persona %q: %v\n", name, err)
 			os.Exit(1)
@@ -303,6 +349,13 @@ func sessionsCommandOne(p *Persona, dataRoot string) {
 		}
 		if !ti.Equal(tj) {
 			return ti.After(tj) // descending: newest first
+		}
+		if iok {
+			ni := sessionNano(strings.TrimSuffix(names[i], filepath.Ext(names[i])))
+			nj := sessionNano(strings.TrimSuffix(names[j], filepath.Ext(names[j])))
+			if ni != nj {
+				return ni > nj
+			}
 		}
 		return names[i] > names[j]
 	})

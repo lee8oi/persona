@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,13 +24,19 @@ type Message struct {
 // Session is the on-disk unit of persistence per persona: everything needed
 // to reconstruct a conversation, including the persona system prompt.
 type Session struct {
-	Persona  string    `json:"persona,omitempty"`  // owning persona name
-	Model    string    `json:"model"`              // model tag used for this session
-	System   string    `json:"system"`             // persona system prompt
-	Summary  string    `json:"summary,omitempty"`  // rolling compaction of evicted turns
-	Evicted  int       `json:"evicted,omitempty"`  // total messages evicted by trimming (all time)
-	Archived bool      `json:"archived,omitempty"` // true once any eviction went to the archive (footer wording)
-	Messages []Message `json:"messages"`           // live dialogue (user/assistant pairs)
+	Persona  string `json:"persona,omitempty"`  // owning persona name
+	Model    string `json:"model"`              // model tag used for this session
+	System   string `json:"system"`             // persona system prompt
+	Summary  string `json:"summary,omitempty"`  // rolling compaction of evicted turns
+	Evicted  int    `json:"evicted,omitempty"`  // total messages evicted by trimming (all time)
+	Archived bool   `json:"archived,omitempty"` // true once any eviction went to the archive (footer wording)
+	Archive  string `json:"archive,omitempty"`  // archive stem when this session shares another session's archive (/save copy)
+
+	// SummaryPending counts archived messages not yet folded into Summary
+	// by compaction (a failed compaction leaves them pending so the next
+	// successful one catches up). Not meaningful without -compact.
+	SummaryPending int       `json:"summary_pending,omitempty"`
+	Messages       []Message `json:"messages"` // live dialogue (user/assistant pairs)
 
 	// Inject holds recalled archive excerpts attached to the next request
 	// only. Not serialized: the verbatim text lives in the archive; the
@@ -40,22 +45,53 @@ type Session struct {
 }
 
 // Save writes the session as pretty-printed JSON, creating directories as
-// needed. The write is atomic: marshal, write a temp file alongside the
-// target, then rename over it, so a crash mid-save can never leave a
-// truncated session file behind.
+// needed. The write is atomic: marshal, write a uniquely named temp file
+// alongside the target, fsync it, then rename over the target, so a crash
+// mid-save can never leave a truncated session file behind. The directory
+// is fsynced after the rename so the new file survives a power loss.
+// Files are written 0600 and new directories 0700: sessions are private
+// conversations.
 func (s *Session) Save(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	data = append(data, '\n')
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	ok = true
+	return syncDir(dir)
 }
 
 // LoadSession reads a previously saved session file.
@@ -83,6 +119,7 @@ func findLatestSession(dir string) (string, bool) {
 		return "", false
 	}
 	bestStamp, bestPlain := "", ""
+	bestNano := 0
 	var bestTime time.Time
 	var bestPlainTime time.Time
 	for _, e := range entries {
@@ -93,9 +130,11 @@ func findLatestSession(dir string) (string, bool) {
 		stem := strings.TrimSuffix(name, filepath.Ext(name))
 		if len(stem) >= 17 {
 			if t, perr := time.Parse("2006-01-02-150405", stem[:17]); perr == nil {
+				nano := sessionNano(stem)
 				if bestStamp == "" || t.After(bestTime) ||
-					(t.Equal(bestTime) && name > bestStamp) {
-					bestStamp, bestTime = name, t
+					(t.Equal(bestTime) && nano > bestNano) ||
+					(t.Equal(bestTime) && nano == bestNano && name > bestStamp) {
+					bestStamp, bestTime, bestNano = name, t, nano
 				}
 				continue
 			}
@@ -116,6 +155,27 @@ func findLatestSession(dir string) (string, bool) {
 	return "", false
 }
 
+// sessionNano reads the optional nanosecond field that follows the
+// 17-character timestamp prefix ("-" plus exactly 9 digits). Older names
+// without it sort as nanosecond 0 within their second.
+func sessionNano(stem string) int {
+	if len(stem) < 27 || stem[17] != '-' {
+		return 0
+	}
+	n := 0
+	for i := 18; i < 27; i++ {
+		c := stem[i]
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	if len(stem) > 27 && stem[27] != '-' {
+		return 0
+	}
+	return n
+}
+
 // ---------------------------------------------------------------------------
 // Archive (lossless cold storage for evicted/archived turns)
 // ---------------------------------------------------------------------------
@@ -126,36 +186,42 @@ func findLatestSession(dir string) (string, bool) {
 // that ordering is the losslessness invariant — a crash mid-sequence can
 // duplicate a line in the archive but can never lose one. Appends are
 // fsync'd; archive events are rare, so the cost is nil.
-func appendArchive(archivePath string, msgs []Message) error {
+//
+// firstOrdinal is the stable ordinal of msgs[0] within the session's
+// lifetime (see archive IDs below). Each line records id "m:<ordinal>" so
+// a batch re-appended after a crash is recognized as a duplicate even when
+// other batches sit between the copies.
+func appendArchive(archivePath string, msgs []Message, firstOrdinal int) error {
 	if len(msgs) == 0 {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(archivePath), 0o755); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(archivePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
 	now := time.Now().UTC().Format(time.RFC3339)
-	w := bufio.NewWriter(f)
-	enc := json.NewEncoder(w)
+	var b strings.Builder
 	for i := range msgs {
-		line := archiveLine{Time: now, Role: msgs[i].Role, Content: msgs[i].Content}
-		if err := enc.Encode(line); err != nil {
+		line := archiveLine{
+			ID:      archiveID(firstOrdinal + i),
+			Time:    now,
+			Role:    msgs[i].Role,
+			Content: msgs[i].Content,
+		}
+		data, err := json.Marshal(line)
+		if err != nil {
 			return err
 		}
+		b.Write(data)
+		b.WriteByte('\n')
 	}
-	if err := w.Flush(); err != nil {
-		return err
-	}
-	return f.Sync()
+	return appendArchiveBytes(archivePath, []byte(b.String()))
+}
+
+func archiveID(ordinal int) string {
+	return fmt.Sprintf("m:%d", ordinal)
 }
 
 // archiveLine is one verbatim archived message. Time records when the
 // message was archived (per-message original times were never tracked).
 type archiveLine struct {
+	ID      string `json:"id,omitempty"` // stable "m:<ordinal>"; absent in archives written before v1.2.0
 	Time    string `json:"time"`
 	Role    string `json:"role"`
 	Content string `json:"content"`
@@ -256,17 +322,86 @@ func summarizeChunk(a api, model string, chunk []Message, prev string) (string, 
 
 // transition such as the end of a session at /new.
 func archiveMarker(archivePath, note string) error {
-	if err := os.MkdirAll(filepath.Dir(archivePath), 0o755); err != nil {
+	now := time.Now().UTC().Format(time.RFC3339)
+	return appendArchiveBytes(archivePath, []byte(now+" "+note+"\n"))
+}
+
+// appendArchiveBytes appends one complete record block to an archive.
+// Before writing it repairs a torn tail: if the file does not end in a
+// newline, a previous append died mid-line, and appending now would glue
+// the new record onto that fragment so both become one unparsable line.
+// The fragment is truncated away (it was never a complete record, and the
+// live session still holds those messages until the save that follows
+// archival). The append is fsynced, and so is the directory when the file
+// is newly created.
+func appendArchiveBytes(archivePath string, data []byte) error {
+	dir := filepath.Dir(archivePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(archivePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	_, statErr := os.Stat(archivePath)
+	created := os.IsNotExist(statErr)
+	f, err := os.OpenFile(archivePath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	now := time.Now().UTC().Format(time.RFC3339)
-	_, err = fmt.Fprintf(f, "%s %s\n", now, note)
-	return err
+	if err := repairArchiveTail(f); err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, 2); err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	if created {
+		return syncDir(dir)
+	}
+	return nil
+}
+
+// repairArchiveTail truncates an unterminated final line, if any.
+func repairArchiveTail(f *os.File) error {
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := st.Size()
+	if size == 0 {
+		return nil
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	// Scan backwards for the previous newline.
+	const chunk = 4096
+	pos := size
+	buf := make([]byte, chunk)
+	for pos > 0 {
+		n := int64(chunk)
+		if pos < n {
+			n = pos
+		}
+		start := pos - n
+		if _, err := f.ReadAt(buf[:n], start); err != nil {
+			return err
+		}
+		for i := int(n) - 1; i >= 0; i-- {
+			if buf[i] == '\n' {
+				return f.Truncate(start + int64(i) + 1)
+			}
+		}
+		pos = start
+	}
+	return f.Truncate(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +432,33 @@ func readArchiveLines(path string) []archiveLine {
 		var al archiveLine
 		if json.Unmarshal([]byte(line), &al) != nil {
 			continue // torn tail or marker line: skip, never fail
+		}
+		out = append(out, al)
+	}
+	return dedupArchive(out)
+}
+
+// dedupArchive drops messages that a crash re-appended.
+//
+// Lines carrying a stable id (written since v1.2.0) are kept only on the
+// first occurrence of that id, wherever the repeat sits, so non-adjacent
+// duplicate batches (A, B, A, B) collapse too.
+//
+// Legacy lines without an id keep the previous rule: consecutive identical
+// (role, content) lines collapse. Legacy lines carry nothing that tells a
+// crash replay apart from a genuinely repeated message, so non-adjacent
+// legacy repeats are kept rather than risk dropping real turns.
+func dedupArchive(lines []archiveLine) []archiveLine {
+	seen := map[string]bool{}
+	out := make([]archiveLine, 0, len(lines))
+	for _, al := range lines {
+		if al.ID != "" {
+			if seen[al.ID] {
+				continue
+			}
+			seen[al.ID] = true
+			out = append(out, al)
+			continue
 		}
 		out = append(out, al)
 	}
@@ -334,7 +496,7 @@ func recallCommand(archiveDir, arg string, inject *[]Message) {
 	for _, f := range files {
 		for _, al := range readArchiveLines(f) {
 			key := al.Role + "\x00" + al.Content
-			if key == prevKey {
+			if al.ID == "" && key == prevKey {
 				continue
 			}
 			prevKey = key
@@ -430,6 +592,26 @@ func archivePathFor(sessionPath string) string {
 	dir := filepath.Dir(filepath.Dir(sessionPath)) // sessions/ -> persona dir
 	stem := strings.TrimSuffix(filepath.Base(sessionPath), ".json")
 	return filepath.Join(dir, "archive", stem+".jsonl")
+}
+
+// archivePathForSession is archivePathFor, except a session that shares
+// another session's archive (a /save copy records that archive's stem)
+// resolves to the shared archive, so /rebuild-summary still sees the
+// history archived before the copy was made.
+func archivePathForSession(sess *Session, sessionPath string) string {
+	if sess != nil && sess.Archive != "" && validName(sess.Archive) == nil {
+		dir := filepath.Dir(filepath.Dir(sessionPath))
+		return filepath.Join(dir, "archive", sess.Archive+".jsonl")
+	}
+	return archivePathFor(sessionPath)
+}
+
+// archiveStem returns the archive stem a session currently writes to.
+func archiveStem(sess *Session, sessionPath string) string {
+	if sess != nil && sess.Archive != "" && validName(sess.Archive) == nil {
+		return sess.Archive
+	}
+	return strings.TrimSuffix(filepath.Base(sessionPath), ".json")
 }
 
 // resolveSessionPath finds a session file by name or path. Absolute paths

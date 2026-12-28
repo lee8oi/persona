@@ -46,10 +46,24 @@ func (s *Session) buildPrompt() []Message {
 // only dialogue turns are touched here.
 func (s *Session) trim(budget int) []Message {
 	var evicted []Message
-	for promptEstimate(s.buildPrompt()) > budget && len(s.Messages) >= 2 {
+	for promptEstimate(s.buildPrompt()) > budget {
+		// Never evict the latest exchange: the trailing user/assistant
+		// pair, or the trailing user message when a reply is still
+		// pending. An oversized latest exchange stays live even if the
+		// prompt then exceeds the budget.
+		keep := 2
+		if len(s.Messages) > 0 && s.Messages[len(s.Messages)-1].Role == "user" {
+			keep = 1
+		}
+		if len(s.Messages) <= keep {
+			break
+		}
 		n := 2
 		if s.Messages[0].Role == "assistant" {
 			n = 1
+		}
+		if len(s.Messages)-n < keep {
+			break
 		}
 		evicted = append(evicted, s.Messages[:n]...)
 		s.Messages = s.Messages[n:]

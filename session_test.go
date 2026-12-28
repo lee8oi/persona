@@ -172,7 +172,7 @@ func TestAppendArchiveLineFormat(t *testing.T) {
 		{Role: "user", Content: "hello"},
 		{Role: "assistant", Content: "multi\nline\ncontent"},
 	}
-	if err := appendArchive(path, msgs); err != nil {
+	if err := appendArchive(path, msgs, 0); err != nil {
 		t.Fatalf("appendArchive: %v", err)
 	}
 	lines := readArchiveLines(path)
@@ -206,10 +206,10 @@ func readRawFirstLine(t *testing.T, path string) string {
 func TestAppendArchiveAppendsNotOverwrites(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "a.jsonl")
-	if err := appendArchive(path, []Message{{Role: "user", Content: "one"}}); err != nil {
+	if err := appendArchive(path, []Message{{Role: "user", Content: "one"}}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := appendArchive(path, []Message{{Role: "user", Content: "two"}}); err != nil {
+	if err := appendArchive(path, []Message{{Role: "user", Content: "two"}}, 1); err != nil {
 		t.Fatal(err)
 	}
 	lines := readArchiveLines(path)

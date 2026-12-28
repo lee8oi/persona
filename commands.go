@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -62,7 +61,7 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 		// must read from the REPL's scanner: the REPL buffers stdin
 		// ahead, so fmt.Scanln on os.Stdin races the buffer and misses
 		// piped input entirely.
-		apath := archivePathFor(*path)
+		apath := archivePathForSession(sess, *path)
 		lines := readArchiveLines(apath)
 		if len(lines) == 0 {
 			fmt.Println("(nothing archived for this session; a rebuild needs archived turns)")
@@ -101,22 +100,40 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 		} else {
 			*model = arg
 			sess.Model = arg
+			// Persist now: otherwise a crash or closed terminal before the
+			// next exchange would resume on the previous model.
+			if err := sess.Save(*path); err != nil {
+				fmt.Fprintf(os.Stderr, "[error] session save failed after /model: %v (switch kept in memory only)\n", err)
+			}
 			fmt.Printf("switched to %s (history carries over)\n", arg)
 		}
 
 	case "save":
 		if arg == "" {
 			fmt.Println("usage: /save <name>")
+		} else if err := validName(arg); err != nil {
+			fmt.Fprintf(os.Stderr, "[error] bad save name: %v\n", err)
 		} else {
 			// Timestamp prefix keeps lexicographic sort chronological:
 			// plain <name>.json would sort after all timestamped files
 			// and hijack bare "resume latest" forever.
-			target := filepath.Join(dir, time.Now().Format("2006-01-02-150405")+"-"+arg+".json")
+			target := saveCopyPath(dir, arg)
+			// The copy keeps the archive it already has, so turns archived
+			// before the copy stay visible to /rebuild-summary.
+			prevArchive := sess.Archive
+			sess.Archive = archiveStem(sess, *path)
 			if err := sess.Save(target); err != nil {
+				sess.Archive = prevArchive
 				fmt.Fprintf(os.Stderr, "[error] %v\n", err)
 			} else {
-				*path = target
-				fmt.Printf("saved: %s\n", target)
+				if err := adoptSessionLock(target); err != nil {
+					sess.Archive = prevArchive
+					os.Remove(target)
+					fmt.Fprintf(os.Stderr, "[error] %v\n", err)
+				} else {
+					*path = target
+					fmt.Printf("saved: %s\n", target)
+				}
 			}
 		}
 
@@ -124,17 +141,26 @@ func handleCommand(line string, sessPtr **Session, path *string, model *string, 
 		// Losslessness invariant: the live dialogue is archived verbatim
 		// before the session is discarded. Never rebind with unarchived
 		// turns outstanding.
+		next := newSessionPath(dir)
+		nextLock, err := lockSession(next)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[error] %v\n", err)
+			return false
+		}
 		if len(sess.Messages) > 0 {
-			if err := appendArchive(archivePathFor(*path), sess.Messages); err != nil {
+			if err := appendArchive(archivePathForSession(sess, *path), sess.Messages, sess.Evicted); err != nil {
+				nextLock.Unlock()
 				fmt.Fprintf(os.Stderr, "[error] archive append failed: %v\n", err)
 				return false // keep the current session; nothing lost
 			}
 		}
-		if err := archiveMarker(archivePathFor(*path), "--- session archived at /new ---"); err != nil {
+		heldSession.Unlock()
+		heldSession = nextLock
+		if err := archiveMarker(archivePathForSession(sess, *path), "--- session archived at /new ---"); err != nil {
 			fmt.Fprintf(os.Stderr, "[warn] archive marker failed: %v\n", err)
 		}
 		*sessPtr = &Session{Persona: sess.Persona, Model: *model, System: sess.System}
-		*path = filepath.Join(dir, time.Now().Format("2006-01-02-150405")+".json")
+		*path = next
 		fmt.Printf("new session: %s\n", *path)
 
 	case "history":

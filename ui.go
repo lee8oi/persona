@@ -28,6 +28,8 @@ func isTTY(f *os.File) bool {
 type spinner struct {
 	stopOnce sync.Once
 	stopped  chan struct{}
+	done     chan struct{}
+	label    string
 }
 
 // startSpinner begins rendering "<label> | 12s" refreshed in place.
@@ -35,8 +37,9 @@ func startSpinner(label string) *spinner {
 	if !isTTY(os.Stdout) {
 		return nil
 	}
-	sp := &spinner{stopped: make(chan struct{})}
+	sp := &spinner{stopped: make(chan struct{}), done: make(chan struct{}), label: label}
 	go func() {
+		defer close(sp.done)
 		frames := []string{"|", "/", "-", "\\"}
 		start := time.Now()
 		tick := time.NewTicker(120 * time.Millisecond)
@@ -63,6 +66,11 @@ func (sp *spinner) Stop() {
 	}
 	sp.stopOnce.Do(func() {
 		close(sp.stopped)
-		fmt.Print("\r" + strings.Repeat(" ", 48) + "\r")
+		<-sp.done
+		width := len([]rune(sp.label)) + 16
+		if width < 48 {
+			width = 48
+		}
+		fmt.Print("\r" + strings.Repeat(" ", width) + "\r")
 	})
 }

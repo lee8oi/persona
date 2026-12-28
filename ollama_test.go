@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -63,7 +64,7 @@ func ndjsonHandler(tokens []string, hang bool, done bool) http.HandlerFunc {
 func TestStreamChatHappyPath(t *testing.T) {
 	srv := httptest.NewServer(ndjsonHandler([]string{"hello", " world"}, false, true))
 	defer srv.Close()
-	got, err := streamChat(newTestAPI(srv), "qwen3:8b", []Message{{Role: "user", Content: "hi"}})
+	got, err := streamChat(context.Background(), newTestAPI(srv), "qwen3:8b", []Message{{Role: "user", Content: "hi"}})
 	if err != nil {
 		t.Fatalf("streamChat: %v", err)
 	}
@@ -77,7 +78,7 @@ func TestStreamChatCutWithoutDoneFails(t *testing.T) {
 	// return an error, not the partial text as success.
 	srv := httptest.NewServer(ndjsonHandler([]string{"partial"}, false, false))
 	defer srv.Close()
-	got, err := streamChat(newTestAPI(srv), "qwen3:8b", []Message{{Role: "user", Content: "hi"}})
+	got, err := streamChat(context.Background(), newTestAPI(srv), "qwen3:8b", []Message{{Role: "user", Content: "hi"}})
 	if err == nil {
 		t.Fatalf("cut stream returned success with %q", got)
 	}
@@ -91,7 +92,7 @@ func TestStreamChatServerErrorChunk(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{"error": "model not found"})
 	}))
 	defer srv.Close()
-	_, err := streamChat(newTestAPI(srv), "qwen3:8b", nil)
+	_, err := streamChat(context.Background(), newTestAPI(srv), "qwen3:8b", nil)
 	if err == nil || !strings.Contains(err.Error(), "model not found") {
 		t.Errorf("error chunk must propagate, got %v", err)
 	}
@@ -113,7 +114,7 @@ func TestStreamChatHungHeadersTimesOut(t *testing.T) {
 	}
 	a.HTTPClient = shortClient
 	start := time.Now()
-	_, err := streamChat(a, "qwen3:8b", nil)
+	_, err := streamChat(context.Background(), a, "qwen3:8b", nil)
 	if err == nil {
 		t.Fatal("hung server must produce an error")
 	}

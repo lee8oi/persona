@@ -100,17 +100,31 @@ func buildRequest(model string, msgs []Message, stream bool, a api) (io.Reader, 
 	return bytes.NewReader(data), nil
 }
 
+// streamIdleTimeout bounds silence after streaming has started. A healthy
+// reply keeps producing tokens; a stall this long means the server wedged.
+const streamIdleTimeout = 3 * time.Minute
+
 // streamChat POSTs with Stream:true and prints tokens as they arrive,
 // returning the full accumulated reply for history storage. The server-side
 // KV cache prefix is reused between calls while the model stays loaded,
 // keeping incremental prefill cheap.
-func streamChat(a api, model string, msgs []Message) (string, error) {
+//
+// ctx cancels the request (Ctrl-C during generation). A non-200 status or a
+// malformed stream line is an error, so a partial reply is not saved as
+// complete.
+func streamChat(ctx context.Context, a api, model string, msgs []Message) (string, error) {
 	body, err := buildRequest(model, msgs, true, a)
 	if err != nil {
 		return "", err
 	}
 	spin := startSpinner("[" + model + "] thinking")
-	resp, err := a.HTTPClient.Post(a.Endpoint, "application/json", body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.Endpoint, body)
+	if err != nil {
+		spin.Stop()
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.HTTPClient.Do(req)
 	if err != nil {
 		spin.Stop()
 		return "", err
@@ -118,15 +132,28 @@ func streamChat(a api, model string, msgs []Message) (string, error) {
 	defer resp.Body.Close()
 	defer spin.Stop()
 
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("ollama: HTTP %s: %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+
+	idle := time.AfterFunc(streamIdleTimeout, func() { resp.Body.Close() })
+	defer idle.Stop()
+
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
 	var full strings.Builder
 	done := false
 	for sc.Scan() {
+		idle.Reset(streamIdleTimeout)
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
 		var c chatChunk
-		if json.Unmarshal(sc.Bytes(), &c) != nil {
-			continue // tolerate malformed lines rather than die mid-reply
+		if err := json.Unmarshal(line, &c); err != nil {
+			return full.String(), fmt.Errorf("ollama: malformed stream line: %w", err)
 		}
 		if c.Error != "" {
 			return full.String(), fmt.Errorf("ollama: %s", c.Error)
@@ -142,7 +169,13 @@ func streamChat(a api, model string, msgs []Message) (string, error) {
 		}
 	}
 	if err := sc.Err(); err != nil {
+		if ctx.Err() != nil {
+			return full.String(), fmt.Errorf("generation cancelled")
+		}
 		return full.String(), err
+	}
+	if ctx.Err() != nil {
+		return full.String(), fmt.Errorf("generation cancelled")
 	}
 	// Clean EOF without a done chunk means the stream was cut mid-reply —
 	// typically the server died. Treat as failure so the caller rolls the
@@ -174,6 +207,10 @@ func complete(a api, model string, msgs []Message) (string, error) {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("ollama: HTTP %s: %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
 
 	var out chatChunk
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -181,6 +218,12 @@ func complete(a api, model string, msgs []Message) (string, error) {
 	}
 	if out.Error != "" {
 		return "", fmt.Errorf("ollama: %s", out.Error)
+	}
+	if !out.Done {
+		return "", fmt.Errorf("ollama: response ended without completion")
+	}
+	if strings.TrimSpace(out.Message.Content) == "" {
+		return "", fmt.Errorf("ollama: empty completion")
 	}
 	return out.Message.Content, nil
 }
@@ -194,28 +237,28 @@ func complete(a api, model string, msgs []Message) (string, error) {
 // chunk roll-forward (summarizeChunk) must stay in lockstep.
 const archivistSysPrompt = "You are a conversation archivist. Merge the conversation excerpt into the previous summary, if any. Preserve personal facts, decisions, names, commitments, and unresolved questions. Write in third person, at most ~400 words. Output only the summary."
 
+// summarizeMessages merges msgs into prev, chunked with packChunks so a
+// large eviction does not become one oversized request. All-or-nothing:
+// any chunk failure returns the error and the caller keeps prev.
+func summarizeMessages(a api, model string, msgs []Message, prev string) (string, error) {
+	summary := prev
+	for i, ch := range packChunks(msgs) {
+		next, err := summarizeChunk(a, model, ch, summary)
+		if err != nil {
+			return prev, fmt.Errorf("chunk %d: %w", i+1, err)
+		}
+		summary = next
+	}
+	return summary, nil
+}
+
+// summarize merges evicted turns into the existing rolling summary. On
+// failure it returns the previous summary unchanged (never data loss).
 func summarize(a api, model string, evicted []Message, prev string) string {
-	const sys = archivistSysPrompt
-
-	var b strings.Builder
-	if prev != "" {
-		b.WriteString("Previous summary:\n")
-		b.WriteString(prev)
-		b.WriteString("\n\n")
-	}
-	b.WriteString("Conversation excerpt:\n")
-	for _, m := range evicted {
-		fmt.Fprintf(&b, "%s: %s\n", m.Role, m.Content)
-	}
-	b.WriteString("\nUpdated summary:")
-
-	text, err := complete(a, model, []Message{
-		{Role: "system", Content: sys},
-		{Role: "user", Content: b.String()},
-	})
+	next, err := summarizeMessages(a, model, evicted, prev)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "\n[warn] compaction failed: %v (keeping previous summary)\n", err)
 		return prev
 	}
-	return text
+	return next
 }
