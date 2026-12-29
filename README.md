@@ -255,4 +255,6 @@ Ready-to-copy examples live in `examples/`:
 
 ## License
 
-Personal project; no license terms defined yet.
+Licensed under the Apache License, Version 2.0 — see [LICENSE](LICENSE).
+
+Copyright 2026 Lee Forest.
